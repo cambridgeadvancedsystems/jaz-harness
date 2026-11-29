@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,11 +49,12 @@ type clientProcState struct {
 // Client connects to a remote jaz-exec-server over authenticated WebSocket
 // JSON-RPC 2.0 and implements executor.Executor.
 type Client struct {
-	conn           *websocket.Conn
-	workspaceDir   string
-	sessionID      string
-	platformOS     string
-	maxOutputBytes int
+	conn               *websocket.Conn
+	workspaceDir       string
+	serverWorkspaceDir string
+	sessionID          string
+	platformOS         string
+	maxOutputBytes     int
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
@@ -138,6 +140,7 @@ func DialWithConfig(ctx context.Context, cfg DialConfig) (*Client, error) {
 		return nil, fmt.Errorf("jaz-exec-server initialize: %w", err)
 	}
 	c.sessionID = initRes.SessionID
+	c.serverWorkspaceDir = initRes.WorkspaceDir
 	c.platformOS = strings.ToLower(strings.TrimSpace(initRes.PlatformOS))
 	if c.workspaceDir == "" {
 		c.workspaceDir = initRes.WorkspaceDir
@@ -298,6 +301,9 @@ func (c *Client) sendFrame(frame rpcFrame) error {
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	id := c.nextID.Add(1)
 	idRaw, _ := json.Marshal(id)
 	key := string(idRaw)
@@ -330,6 +336,11 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		c.pendingMu.Lock()
 		delete(c.pending, key)
 		c.pendingMu.Unlock()
+		if method == MethodWorkspace {
+			go func() {
+				_ = c.sendFrame(rpcFrame{Method: NotifyCancelWorkspace, Params: idRaw})
+			}()
+		}
 		return ctx.Err()
 	case <-c.done:
 		c.pendingMu.Lock()
@@ -620,4 +631,19 @@ func (c *Client) Rename(ctx context.Context, oldPath, newPath string) error {
 		NewPath:       newPath,
 		CreateParents: &createParents,
 	}, nil)
+}
+
+func (c *Client) RunWorkspace(ctx context.Context, p executor.WorkspaceRequest) (executor.WorkspaceResult, error) {
+	base, err := executor.RelativeWorkspacePath(c.serverWorkspaceDir, c.workspaceDir)
+	if err != nil {
+		return executor.WorkspaceResult{}, err
+	}
+	scope, err := executor.WorkspacePath(p.Scope)
+	if err != nil {
+		return executor.WorkspaceResult{}, err
+	}
+	p.Scope = path.Join(base, scope)
+	var result executor.WorkspaceResult
+	err = c.call(ctx, MethodWorkspace, p, &result)
+	return result, err
 }

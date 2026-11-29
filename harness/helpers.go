@@ -36,7 +36,7 @@ func (e *Engine) Subscribe(threadID string) (<-chan schema.SessionEvent, func())
 	return ch, unsub
 }
 
-func (e *Engine) publishEvent(ctx context.Context, threadID string, epoch int64, evType schema.EventType, payload map[string]any) {
+func (e *Engine) publishEvent(ctx context.Context, threadID string, epoch int64, evType schema.EventType, payload map[string]any) error {
 	saved, err := e.store.AppendEvent(ctx, schema.SessionEvent{
 		ThreadID:  threadID,
 		TurnEpoch: epoch,
@@ -45,7 +45,7 @@ func (e *Engine) publishEvent(ctx context.Context, threadID string, epoch int64,
 		CreatedAt: time.Now().UTC(),
 	})
 	if err != nil {
-		return
+		return err
 	}
 	e.subMu.RLock()
 	for ch := range e.subscribers[threadID] {
@@ -55,6 +55,7 @@ func (e *Engine) publishEvent(ctx context.Context, threadID string, epoch int64,
 		}
 	}
 	e.subMu.RUnlock()
+	return nil
 }
 
 func (e *Engine) CreateThread(ctx context.Context, th schema.Thread) (schema.Thread, error) {
@@ -121,61 +122,72 @@ func (e *Engine) Cancel(threadID string) bool {
 	return true
 }
 
-func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) []schema.ContentBlock {
+func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) ([]schema.ContentBlock, schema.Usage) {
 	results := make([]schema.ContentBlock, len(calls))
+	usage := make([]schema.Usage, len(calls))
 	var wg sync.WaitGroup
+	execute := func(i int, call schema.ContentBlock) {
+		var argsAny any
+		_ = json.Unmarshal(call.Arguments, &argsAny)
+		e.publishEvent(ctx, threadID, epoch, schema.EventToolCallStarted, map[string]any{
+			"call_id":   call.CallID,
+			"tool":      call.Name,
+			"arguments": argsAny,
+			"status":    "running",
+		})
+		callCtx := tools.WithToolCallID(ctx, call.CallID)
+		res, err := e.tools.ExecuteResult(callCtx, call.Name, call.Arguments)
+		out := res.Text
+		status := "completed"
+		if err != nil {
+			status = "failed"
+			out = err.Error()
+		}
+		usage[i] = res.Usage
+		evPayload := map[string]any{
+			"call_id":  call.CallID,
+			"tool":     call.Name,
+			"status":   status,
+			"output":   out,
+			"is_error": err != nil,
+		}
+		if len(res.Images) > 0 {
+			evPayload["image_count"] = len(res.Images)
+		}
+		if res.Kind != "" {
+			evPayload["kind"] = res.Kind
+		}
+		if len(res.Diffs) > 0 {
+			evPayload["diffs"] = res.Diffs
+		}
+		if len(res.Metadata) > 0 {
+			evPayload["metadata"] = res.Metadata
+		}
+		e.publishEvent(ctx, threadID, epoch, schema.EventToolCallResult, evPayload)
+		results[i] = schema.ContentBlock{
+			Type:    schema.BlockToolResult,
+			CallID:  call.CallID,
+			Name:    call.Name,
+			Output:  out,
+			Images:  res.Images,
+			IsError: err != nil,
+		}
+	}
 	for i, call := range calls {
-		i := i
-		call := call
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var argsAny any
-			_ = json.Unmarshal(call.Arguments, &argsAny)
-			e.publishEvent(ctx, threadID, epoch, schema.EventToolCallStarted, map[string]any{
-				"call_id":   call.CallID,
-				"tool":      call.Name,
-				"arguments": argsAny,
-				"status":    "running",
-			})
-			callCtx := tools.WithToolCallID(ctx, call.CallID)
-			res, err := e.tools.ExecuteResult(callCtx, call.Name, call.Arguments)
-			out := res.Text
-			isErr := false
-			if err != nil {
-				isErr = true
-				out = err.Error()
-			}
-			status := "completed"
-			if isErr {
-				status = "failed"
-			}
-			evPayload := map[string]any{
-				"call_id":  call.CallID,
-				"tool":     call.Name,
-				"status":   status,
-				"output":   out,
-				"is_error": isErr,
-			}
-			if len(res.Images) > 0 {
-				evPayload["image_count"] = len(res.Images)
-			}
-			if len(res.Metadata) > 0 {
-				evPayload["metadata"] = res.Metadata
-			}
-			e.publishEvent(ctx, threadID, epoch, schema.EventToolCallResult, evPayload)
-			results[i] = schema.ContentBlock{
-				Type:    schema.BlockToolResult,
-				CallID:  call.CallID,
-				Name:    call.Name,
-				Output:  out,
-				Images:  res.Images,
-				IsError: isErr,
-			}
-		}()
+		if tools.IsPlanUpdate(call.Name, call.Arguments) {
+			execute(i, call)
+			continue
+		}
+		wg.Go(func() {
+			execute(i, call)
+		})
 	}
 	wg.Wait()
-	return results
+	var combined schema.Usage
+	for _, cost := range usage {
+		combined.Add(cost)
+	}
+	return results, combined
 }
 
 func (e *Engine) assembleSystemPrompt(th schema.Thread) string {

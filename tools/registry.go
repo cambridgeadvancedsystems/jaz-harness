@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
 	"github.com/cambridgeadvancedsystems/jaz-harness/mcp"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
@@ -25,6 +26,9 @@ type Result struct {
 	Text     string
 	Images   []schema.ImageSource
 	Metadata map[string]any
+	Usage    schema.Usage // Additional model usage incurred by the tool.
+	Diffs    []executor.FileDiff
+	Kind     string
 }
 
 // RichHandler returns both text output and optional multimodal image attachments.
@@ -95,17 +99,23 @@ type Registry struct {
 	skills         *skills.Catalog
 	plugins        *skills.PluginRegistry
 	maxMCPOutBytes int
+	workspace      *WorkspaceToolset
 }
 
 func NewRegistry(skillCat *skills.Catalog, pluginReg *skills.PluginRegistry) *Registry {
-	r := &Registry{
+	r := newRegistry(skillCat, pluginReg)
+	r.registerBuiltins()
+	r.registerRunControl()
+	return r
+}
+
+func newRegistry(skillCat *skills.Catalog, pluginReg *skills.PluginRegistry) *Registry {
+	return &Registry{
 		entries:        make(map[string]entry),
 		skills:         skillCat,
 		plugins:        pluginReg,
 		maxMCPOutBytes: DefaultMaxMCPToolOutputBytes,
 	}
-	r.registerBuiltins()
-	return r
 }
 
 func (r *Registry) SetMaxMCPToolOutputBytes(limit int) {
@@ -280,7 +290,13 @@ func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessag
 
 func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.RawMessage) (Result, error) {
 	r.mu.RLock()
-	e, ok := r.entries[name]
+	lookup := name
+	if name == "subagent" {
+		if _, exists := r.entries[name]; !exists {
+			lookup = SubagentTool
+		}
+	}
+	e, ok := r.entries[lookup]
 	r.mu.RUnlock()
 	if !ok {
 		return Result{}, fmt.Errorf("unknown tool %q", name)
@@ -413,10 +429,7 @@ func (r *Registry) registerBuiltins() {
 		AlwaysLoad:  true,
 		Category:    "core",
 	}, func(ctx context.Context, args json.RawMessage) (Result, error) {
-		var p struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		}
+		var p gatewayCall
 		if err := json.Unmarshal(args, &p); err != nil {
 			return Result{}, err
 		}
@@ -466,23 +479,25 @@ func (r *Registry) registerBuiltins() {
 // TruncateUTF8 trims s to at most limit bytes on valid UTF-8 rune boundaries
 // (keeping 2/3 head and 1/3 tail) with an explicit truncation notice.
 func TruncateUTF8(s string, limit int) string {
+	s = strings.ToValidUTF8(s, "�")
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}
-	head := limit * 2 / 3
-	tail := limit - head
+	marker := fmt.Sprintf("\n... [truncated output; original %d bytes] ...\n", len(s))
+	if limit <= len(marker) {
+		short := "[truncated]"
+		return short[:min(limit, len(short))]
+	}
+	payload := limit - len(marker)
+	head := payload * 2 / 3
+	tail := len(s) - (payload - head)
 	for head > 0 && !utf8.RuneStart(s[head]) {
 		head--
 	}
-	tailStart := len(s) - tail
-	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
-		tailStart++
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
 	}
-	omitted := tailStart - head
-	if omitted <= 0 {
-		return s
-	}
-	return s[:head] + fmt.Sprintf("\n... [truncated %d of %d bytes — narrow query or range to inspect the rest] ...\n", omitted, len(s)) + s[tailStart:]
+	return s[:head] + marker + s[tail:]
 }
 
 func tokenize(s string) []string {

@@ -149,6 +149,9 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			}
 		case "response.completed", "response.incomplete":
 			sawDone = true
+			if evType == "response.incomplete" {
+				stopReason = "incomplete"
+			}
 			if ev.Response != nil {
 				if ev.Response.ID != "" {
 					respID = ev.Response.ID
@@ -156,7 +159,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				if ev.Response.Model != "" {
 					model = ev.Response.Model
 				}
-				if ev.Response.Status != "" {
+				if evType == "response.completed" && ev.Response.Status != "" {
 					stopReason = ev.Response.Status
 				}
 				if ev.Response.Usage != nil {
@@ -186,7 +189,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 	if err != nil {
 		return provider.Response{}, err
 	}
-	if !sawDone && len(rawItems) == 0 {
+	if !sawDone {
 		return provider.Response{}, errors.New(d.ProviderID + " stream ended before response.completed")
 	}
 

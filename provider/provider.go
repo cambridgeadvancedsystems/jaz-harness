@@ -82,6 +82,18 @@ type Response struct {
 	ContinuationToken string // Gemini 4 long-decode continuation token when status requires continuation
 }
 
+// IsTruncatedStopReason identifies a terminal response with incomplete output.
+func IsTruncatedStopReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_tokens", "length", "incomplete", "max_output_tokens",
+		"finish_reason_max_tokens", "model_context_window_exceeded",
+		"continuation", "finish_reason_continuation", "requires_continuation":
+		return true
+	default:
+		return false
+	}
+}
+
 type CompactRequest struct {
 	Model        string
 	SystemPrompt string

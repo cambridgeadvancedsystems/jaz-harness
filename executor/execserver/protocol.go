@@ -43,6 +43,8 @@ const (
 const (
 	MethodInitialize       = "initialize"
 	MethodPing             = "ping"
+	MethodWorkspace        = "fs/workspace"
+	NotifyCancelWorkspace  = "fs/cancelWorkspace"
 	MethodFSReadFile       = "fs/readFile"
 	MethodFSWriteFile      = "fs/writeFile"
 	MethodFSListDir        = "fs/listDir"

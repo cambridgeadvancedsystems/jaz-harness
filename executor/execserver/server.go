@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
@@ -211,12 +212,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 type wsSession struct {
-	id       string
-	server   *Server
-	conn     *websocket.Conn
-	ctx      context.Context
-	cancel   context.CancelFunc
-	inFlight chan struct{}
+	id               string
+	server           *Server
+	conn             *websocket.Conn
+	ctx              context.Context
+	cancel           context.CancelFunc
+	inFlight         chan struct{}
+	workspaceCancels sync.Map
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
@@ -310,7 +312,11 @@ func (sess *wsSession) readLoop() {
 			continue
 		}
 		if len(frame.ID) == 0 {
-			// Notification from client (no response required).
+			if frame.Method == NotifyCancelWorkspace {
+				if cancel, ok := sess.workspaceCancels.Load(string(frame.Params)); ok {
+					cancel.(context.CancelFunc)()
+				}
+			}
 			continue
 		}
 
@@ -319,19 +325,34 @@ func (sess *wsSession) readLoop() {
 		case <-sess.ctx.Done():
 			return
 		}
+		requestCtx := sess.ctx
+		var cancel context.CancelFunc
+		if frame.Method == MethodWorkspace {
+			requestCtx, cancel = context.WithCancel(sess.ctx)
+			if _, exists := sess.workspaceCancels.LoadOrStore(string(frame.ID), cancel); exists {
+				cancel()
+				<-sess.inFlight
+				sess.sendError(frame.ID, &rpcErrorBody{Code: ErrCodeInvalidRequest, Message: "request id is already active"})
+				continue
+			}
+		}
 		sess.wg.Add(1)
 		go func(req rpcFrame) {
 			defer func() {
+				if cancel != nil {
+					sess.workspaceCancels.Delete(string(req.ID))
+					cancel()
+				}
 				<-sess.inFlight
 				sess.wg.Done()
 			}()
-			sess.dispatch(req)
+			sess.dispatch(requestCtx, req)
 		}(frame)
 	}
 }
 
-func (sess *wsSession) dispatch(req rpcFrame) {
-	result, errBody := sess.handleMethod(req.Method, req.Params)
+func (sess *wsSession) dispatch(ctx context.Context, req rpcFrame) {
+	result, errBody := sess.handleMethod(ctx, req.Method, req.Params)
 	if errBody != nil {
 		sess.sendError(req.ID, errBody)
 		return
@@ -339,7 +360,17 @@ func (sess *wsSession) dispatch(req rpcFrame) {
 	sess.sendResult(req.ID, result)
 }
 
-func (sess *wsSession) handleMethod(method string, params json.RawMessage) (any, *rpcErrorBody) {
+func (sess *wsSession) handleMethod(ctx context.Context, method string, params json.RawMessage) (any, *rpcErrorBody) {
+	// The rooted workspace RPC takes this gate within its operation. Older
+	// filesystem RPCs use the same gate so they cannot race a transaction.
+	switch method {
+	case MethodFSWriteFile, MethodFSMkdirAll, MethodFSRemove, MethodFSRename:
+		release, err := sess.server.fs.workspace.LockMutation(ctx)
+		if err != nil {
+			return nil, mapFSError(err)
+		}
+		defer release()
+	}
 	switch method {
 	case MethodInitialize:
 		var p initializeParams
@@ -358,6 +389,17 @@ func (sess *wsSession) handleMethod(method string, params json.RawMessage) (any,
 
 	case MethodPing:
 		return pingResult{OK: true}, nil
+
+	case MethodWorkspace:
+		var p executor.WorkspaceRequest
+		if err := decodeParams(params, &p); err != nil {
+			return nil, invalidParamsErr(err)
+		}
+		result, err := sess.server.fs.workspace.RunWorkspace(ctx, p)
+		if err != nil {
+			return nil, mapFSError(err)
+		}
+		return result, nil
 
 	case MethodFSReadFile:
 		var p fsReadFileParams

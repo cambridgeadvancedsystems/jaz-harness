@@ -416,6 +416,9 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 	}
 
 	a.usage.TotalTokens = a.usage.InputTokens + a.usage.OutputTokens
+	if a.stopReason == "" {
+		a.stopReason = "incomplete"
+	}
 	return provider.Response{
 		ID:         a.respID,
 		Model:      a.model,

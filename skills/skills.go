@@ -16,7 +16,7 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/mcp"
 )
 
-// CloudSkillsSnapshot matches jaz-cloud's compiled in-memory snapshot schema
+// CloudSkillsSnapshot matches the compiled in-memory snapshot schema
 // so 0-pod hosted turns load skills directly from RAM without temp files.
 type CloudSkillsSnapshot struct {
 	Skills []CloudSnapshotSkill `json:"skills"`
@@ -77,7 +77,7 @@ func (c *Catalog) Register(sk *Skill) {
 	c.skills[key] = sk
 }
 
-// LoadSnapshot ingests a jaz-cloud compiled CloudSkillsSnapshot JSON straight
+// LoadSnapshot ingests a compiled CloudSkillsSnapshot JSON straight
 // into memory (0 pods, 0 temp files).
 func (c *Catalog) LoadSnapshot(rawJSON []byte) (int, error) {
 	var snap CloudSkillsSnapshot

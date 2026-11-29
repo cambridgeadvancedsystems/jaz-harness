@@ -1,0 +1,144 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
+	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/cambridgeadvancedsystems/jaz-harness/store"
+	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+)
+
+const (
+	maxSubagentsPerTurn     = 4
+	maxSubagentSteps        = 4
+	maxSubagentOutputTokens = 2048
+	maxSubagentResultBytes  = 12 << 10
+	subagentTimeout         = 90 * time.Second
+)
+
+type turnBudget struct {
+	steps       atomic.Int64
+	children    atomic.Int64
+	heartbeatMu sync.Mutex
+}
+
+func (b *turnBudget) acquireStep(reserve int64) bool {
+	for remaining := b.steps.Load(); remaining > reserve; remaining = b.steps.Load() {
+		if b.steps.CompareAndSwap(remaining, remaining-1) {
+			return true
+		}
+	}
+	return false
+}
+
+type subagentResult struct {
+	ID     string       `json:"id"`
+	Status string       `json:"status"`
+	Path   string       `json:"path"`
+	Mode   string       `json:"mode"`
+	Output string       `json:"output"`
+	Error  string       `json:"error,omitempty"`
+	Steps  int          `json:"steps"`
+	Usage  schema.Usage `json:"usage"`
+}
+
+func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent TurnRequest, budget *turnBudget, req tools.SubagentRequest) (tools.Result, error) {
+	scope, err := executor.WorkspacePath(req.Path)
+	if err != nil {
+		return tools.Result{}, err
+	}
+	writable := req.Mode == "scoped_write"
+	if writable && !canDelegateWrite(scope, parent.SubagentWritablePaths) {
+		return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q", scope)
+	}
+	if budget.steps.Load() <= 1 {
+		return tools.Result{}, fmt.Errorf("insufficient remaining turn steps for delegation")
+	}
+	if budget.children.Add(1) > maxSubagentsPerTurn {
+		return tools.Result{}, fmt.Errorf("turn exceeded its %d-subagent budget", maxSubagentsPerTurn)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, subagentTimeout)
+	defer cancel()
+	steps := req.MaxSteps
+	if steps == 0 {
+		steps = maxSubagentSteps
+	}
+	cfg := Config{
+		MaxStepsPerTurn:   steps,
+		EnableNativeCache: e.cfg.EnableNativeCache,
+		BaseSystemPrompt:  e.cfg.BaseSystemPrompt + "\n\nComplete the delegated task and report findings or edits concisely. Workspace paths are relative to the delegated directory.",
+	}
+	child := New(cfg, store.NewMemoryStore(), e.providers, e.tools.ChildWorkspace(scope, writable), nil, nil)
+	childThread, err := child.CreateThread(runCtx, schema.Thread{
+		Provider:        th.Provider,
+		Model:           th.Model,
+		ReasoningEffort: th.ReasoningEffort,
+		SystemPrompt:    th.SystemPrompt,
+	})
+	if err != nil {
+		return tools.Result{}, err
+	}
+	maxOut := maxSubagentOutputTokens
+	if modelLimit := schema.LookupModel(th.Provider, th.Model).MaxOutputTokens; modelLimit > 0 {
+		maxOut = min(maxOut, modelLimit)
+	}
+	if parent.MaxOutputTokens > 0 {
+		maxOut = min(maxOut, parent.MaxOutputTokens)
+	}
+	res, runErr := child.runTurn(runCtx, TurnRequest{
+		ThreadID:        childThread.ID,
+		Prompt:          req.Prompt,
+		MaxOutputTokens: maxOut,
+		Heartbeat: func(detail string) {
+			if parent.Heartbeat != nil {
+				budget.heartbeatMu.Lock()
+				defer budget.heartbeatMu.Unlock()
+				parent.Heartbeat("subagent:" + detail)
+			}
+		},
+	}, budget, true)
+	out := subagentResult{
+		ID:     childThread.ID,
+		Status: res.Status,
+		Path:   scope,
+		Mode:   req.Mode,
+		Output: tools.TruncateUTF8(res.AssistantText, maxSubagentResultBytes),
+		Steps:  res.Steps,
+		Usage:  res.Usage,
+	}
+	if runErr != nil {
+		if out.Status == "" {
+			out.Status = "failed"
+		}
+		out.Error = tools.TruncateUTF8(runErr.Error(), 1024)
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return tools.Result{}, err
+	}
+	return tools.Result{Text: string(raw), Usage: res.Usage, Metadata: map[string]any{
+		"subagent_id":     out.ID,
+		"subagent_status": out.Status,
+	}}, nil
+}
+
+func canDelegateWrite(scope string, allowed []string) bool {
+	if scope == "." {
+		return false
+	}
+	for _, raw := range allowed {
+		candidate, err := executor.WorkspacePath(raw)
+		if err == nil && candidate != "." && (scope == candidate || strings.HasPrefix(scope, candidate+"/")) {
+			return true
+		}
+	}
+	return false
+}

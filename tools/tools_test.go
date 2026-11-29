@@ -20,7 +20,7 @@ import (
 )
 
 func TestDeferredBM25AndMCPSkillsAndLazyWorkspace(t *testing.T) {
-	// 1. Skills catalog: local dir + jaz-cloud snapshot + remote SEP-2640 MCP server!
+	// 1. Skills catalog: local dir + compiled snapshot + remote SEP-2640 MCP server!
 	skillDir := t.TempDir()
 	localSkill := filepath.Join(skillDir, "deploy-prod")
 	if err := os.MkdirAll(localSkill, 0o755); err != nil {
@@ -221,7 +221,7 @@ func TestEagerCoreImmutableAndExternalToolsStrictlyDeferred(t *testing.T) {
 	if !strings.Contains(trimmed, "[truncated") {
 		t.Fatalf("expected explicit truncation marker, got %q", trimmed)
 	}
-	if !utf8.ValidString(trimmed) {
+	if len(trimmed) > 120 || !utf8.ValidString(trimmed) {
 		t.Fatalf("TruncateUTF8 corrupted UTF-8: %q", trimmed)
 	}
 }

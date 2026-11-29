@@ -150,6 +150,7 @@ type ExecReadResult struct {
 // JSON-RPC protocol (0.171.0+) directly from Go — sending Authorization: Bearer
 // headers over cluster-internal ws:// natively (no loopback forwarder required).
 type CodexExecClient struct {
+	editMu       sync.Mutex
 	conn         *websocket.Conn
 	workspaceDir string
 	platformOS   string

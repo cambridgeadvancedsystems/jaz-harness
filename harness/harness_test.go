@@ -3,6 +3,7 @@ package harness_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -228,6 +229,9 @@ func TestHeartbeatAndGeminiContinuationLoop(t *testing.T) {
 	}
 	if len(pGem.calls) != 2 || pGem.calls[1].Metadata["continuation_token"] != "tok_part2" {
 		t.Fatalf("expected second call to carry continuation_token, got %+v", pGem.calls[1].Metadata)
+	}
+	if !reflect.DeepEqual(pGem.calls[0].Messages, pGem.calls[1].Messages) {
+		t.Fatalf("continuation must use the original request messages: %+v", pGem.calls[1].Messages)
 	}
 	if len(beats) < 3 {
 		t.Fatalf("expected heartbeat callbacks during stream and continuation, got %v", beats)

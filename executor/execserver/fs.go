@@ -16,6 +16,7 @@ import (
 const maxSymlinkHops = 40
 
 type fsService struct {
+	workspace           *executor.WorkspaceFS
 	workspaceDir        string
 	resolvedWorkspace   string
 	restrictToWorkspace bool
@@ -45,6 +46,7 @@ func newFSService(workspaceDir string, restrict bool, maxReadBytes, maxWriteByte
 		maxWriteBytes = DefaultMaxWriteFileBytes
 	}
 	return &fsService{
+		workspace:           executor.NewWorkspaceFS(resolvedWS, maxReadBytes, maxWriteBytes),
 		workspaceDir:        abs,
 		resolvedWorkspace:   resolvedWS,
 		restrictToWorkspace: restrict,

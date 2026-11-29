@@ -119,13 +119,10 @@ func EstimateTokens(systemPrompt string, msgs []schema.Message) int64 {
 	return int64(chars/4) + imageTokens + 1
 }
 
-// ShouldCompact checks whether lastInputTokens (or estimated tokens) crossed
-// the resolved auto-compaction threshold for spec.
+// ShouldCompact compares the reported and current estimated input against
+// the threshold, including tool results appended since the last request.
 func (e *Engine) ShouldCompact(spec schema.ModelSpec, lastInputTokens int64, systemPrompt string, msgs []schema.Message) bool {
-	tokens := lastInputTokens
-	if tokens <= 0 {
-		tokens = EstimateTokens(systemPrompt, msgs)
-	}
+	tokens := max(lastInputTokens, EstimateTokens(systemPrompt, msgs))
 	return tokens >= e.ResolveAutoCompactThreshold(spec)
 }
 
@@ -175,15 +172,6 @@ func (e *Engine) resolveSummaryMaxTokens(spec schema.ModelSpec) int {
 		return spec.MaxOutputTokens
 	}
 	return capTokens
-}
-
-func isTruncatedStopReason(reason string) bool {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "max_tokens", "length", "incomplete", "max_output_tokens":
-		return true
-	default:
-		return false
-	}
 }
 
 // Compact builds a durable CompactionCheckpoint replacing msgs[:splitIdx].
@@ -291,7 +279,7 @@ func (e *Engine) generateSummary(
 	if firstPart == "" {
 		return "", errors.New("compaction produced empty summary")
 	}
-	if !isTruncatedStopReason(resp.StopReason) {
+	if !provider.IsTruncatedStopReason(resp.StopReason) {
 		return firstPart, nil
 	}
 
@@ -318,7 +306,7 @@ func (e *Engine) generateSummary(
 	if err != nil {
 		return "", fmt.Errorf("%w: continuation failed: %v", ErrSummaryTruncated, err)
 	}
-	if isTruncatedStopReason(contResp.StopReason) {
+	if provider.IsTruncatedStopReason(contResp.StopReason) {
 		return "", fmt.Errorf("%w (stop_reason=%s, max_output_tokens=%d)", ErrSummaryTruncated, contResp.StopReason, maxTokens)
 	}
 	secondPart := extractSummaryText(contResp.Blocks)

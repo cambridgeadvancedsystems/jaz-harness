@@ -2,10 +2,10 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
@@ -39,7 +39,9 @@ type TurnRequest struct {
 	EnableWebSearch       *bool
 	EnableImageGeneration *bool // optional per-turn override for native hosted image_generation (OpenAI/Azure)
 	MaxOutputTokens       int
-	CachedContent         string              // optional Gemini 2.5/3 cachedContent name
+	CachedContent         string // optional Gemini 2.5/3 cachedContent name
+	// SubagentWritablePaths authorizes scoped writes under these workspace-relative directories.
+	SubagentWritablePaths []string
 	Heartbeat             func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
 }
 
@@ -186,6 +188,31 @@ func (e *Engine) CompactThread(ctx context.Context, threadID string) (schema.Com
 
 // RunTurn executes a complete multi-step agent turn synchronously on threadID.
 func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
+	budget := &turnBudget{}
+	budget.steps.Store(int64(e.cfg.MaxStepsPerTurn))
+	return e.runTurn(ctx, req, budget, false)
+}
+
+func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudget, child bool) (TurnResult, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	active := &activeRun{cancel: cancel}
+
+	e.runsMu.Lock()
+	if _, busy := e.runs[req.ThreadID]; busy {
+		e.runsMu.Unlock()
+		cancel()
+		return TurnResult{}, fmt.Errorf("thread %s already has an active turn", req.ThreadID)
+	}
+	e.runs[req.ThreadID] = active
+	e.runsMu.Unlock()
+
+	defer func() {
+		cancel()
+		e.runsMu.Lock()
+		delete(e.runs, req.ThreadID)
+		e.runsMu.Unlock()
+	}()
+
 	th, err := e.store.GetThread(ctx, req.ThreadID)
 	if err != nil {
 		return TurnResult{}, err
@@ -209,25 +236,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		return TurnResult{}, fmt.Errorf("provider %q not registered", th.Provider)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	active := &activeRun{cancel: cancel}
-
-	e.runsMu.Lock()
-	if _, busy := e.runs[th.ID]; busy {
-		e.runsMu.Unlock()
-		cancel()
-		return TurnResult{}, fmt.Errorf("thread %s already has an active turn", th.ID)
-	}
-	e.runs[th.ID] = active
-	e.runsMu.Unlock()
-
-	defer func() {
-		cancel()
-		e.runsMu.Lock()
-		delete(e.runs, th.ID)
-		e.runsMu.Unlock()
-	}()
-
 	th.TurnEpoch++
 	th.Status = "running"
 	if err := e.store.UpdateThread(ctx, th); err != nil {
@@ -241,17 +249,6 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		"epoch":    epoch,
 	})
 
-	userBlocks := buildUserBlocks(req.Prompt, req.Images)
-	if len(userBlocks) > 0 {
-		if _, err := e.store.AppendMessage(ctx, th.ID, schema.Message{
-			TurnEpoch: epoch,
-			Role:      schema.RoleUser,
-			Blocks:    userBlocks,
-		}); err != nil {
-			return TurnResult{}, err
-		}
-	}
-
 	sysPrompt := e.assembleSystemPrompt(th)
 	modelSpec := schema.LookupModel(th.Provider, th.Model)
 	useNativeToolSearch := e.cfg.NativeToolSearch && modelSpec.SupportsNativeToolSearch && p.WireFormat() == "anthropic_messages"
@@ -263,12 +260,11 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	provCompaction := e.buildProviderCompaction(th.Provider, modelSpec)
 
 	var (
-		totalUsage               schema.Usage
-		lastInputTokens          int64
-		assistantText            strings.Builder
-		compacted                bool
-		steps                    int
-		pendingContinuationToken string
+		totalUsage      schema.Usage
+		lastInputTokens int64
+		assistantText   strings.Builder
+		compacted       bool
+		steps           int
 	)
 	heartbeat := func(detail string) {
 		if req.Heartbeat != nil {
@@ -278,12 +274,14 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 
 	finishErr := func(status string, runErr error) (TurnResult, error) {
 		th.Status = status
-		_ = e.store.UpdateThread(context.Background(), th)
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = e.store.UpdateThread(saveCtx, th)
 		evType := schema.EventTurnFailed
 		if status == "interrupted" {
 			evType = schema.EventTurnInterrupted
 		}
-		e.publishEvent(context.Background(), th.ID, epoch, evType, map[string]any{
+		e.publishEvent(saveCtx, th.ID, epoch, evType, map[string]any{
 			"status": status,
 			"error":  runErr.Error(),
 		})
@@ -299,16 +297,64 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}, runErr
 	}
 
-	for step := 1; step <= e.cfg.MaxStepsPerTurn; step++ {
-		steps = step
-		if runCtx.Err() != nil {
-			return finishErr("interrupted", runCtx.Err())
-		}
-		heartbeat(fmt.Sprintf("step:%d", step))
+	history, err := e.loadTurnHistory(runCtx, th.ID, epoch)
+	if err != nil {
+		return finishErr("failed", err)
+	}
 
-		allMsgs, err := e.store.ListMessages(runCtx, th.ID, 0)
+	userBlocks := buildUserBlocks(req.Prompt, req.Images)
+	if len(userBlocks) > 0 {
+		msg, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
+			TurnEpoch: epoch,
+			Role:      schema.RoleUser,
+			Blocks:    userBlocks,
+		})
 		if err != nil {
 			return finishErr("failed", err)
+		}
+		history = append(history, msg)
+	}
+
+	control := tools.RunControl{
+		UpdatePlan: func(callCtx context.Context, plan schema.PlanUpdate) error {
+			return e.publishEvent(callCtx, th.ID, epoch, schema.EventPlanUpdate, map[string]any{
+				"explanation": plan.Explanation,
+				"plan":        plan.Plan,
+			})
+		},
+	}
+	var reserve int64
+	if child {
+		reserve = 1 // Leave the parent a model step to process the child result.
+	} else {
+		control.InvokeSubagent = func(callCtx context.Context, request tools.SubagentRequest) (tools.Result, error) {
+			return e.invokeSubagent(callCtx, th, req, budget, request)
+		}
+	}
+
+	nextStep := func() bool {
+		if runCtx.Err() != nil || steps >= e.cfg.MaxStepsPerTurn || !budget.acquireStep(reserve) {
+			return false
+		}
+		steps++
+		return true
+	}
+	appendUserText := func(text string) error {
+		_, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
+			TurnEpoch: epoch,
+			Role:      schema.RoleUser,
+			Blocks:    []schema.ContentBlock{{Type: schema.BlockText, Text: text}},
+		})
+		return err
+	}
+	for nextStep() {
+		heartbeat(fmt.Sprintf("step:%d", steps))
+
+		if steps > 1 {
+			history, err = e.store.ListMessages(runCtx, th.ID, 0)
+			if err != nil {
+				return finishErr("failed", err)
+			}
 		}
 		var latestCP *schema.CompactionCheckpoint
 		if cp, found, _ := e.store.LatestCompaction(runCtx, th.ID); found {
@@ -316,7 +362,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}
 		// Never mutate old messages in-place; prefixes remain byte-identical
 		// until a durable compaction checkpoint is committed.
-		visible := compact.ApplyCheckpoint(latestCP, allMsgs, p.WireFormat())
+		visible := compact.ApplyCheckpoint(latestCP, history, p.WireFormat())
 
 		if e.cfg.AutoCompact && e.compactor.ShouldCompact(modelSpec, lastInputTokens, sysPrompt, visible) {
 			cp, did, cerr := e.compactor.Compact(runCtx, p, th.ID, th.Model, sysPrompt, visible, lastInputTokens)
@@ -324,7 +370,8 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 				saved, serr := e.store.SaveCompaction(runCtx, cp)
 				if serr == nil {
 					compacted = true
-					visible = compact.ApplyCheckpoint(&saved, allMsgs, p.WireFormat())
+					lastInputTokens = 0
+					visible = compact.ApplyCheckpoint(&saved, history, p.WireFormat())
 					e.publishEvent(runCtx, th.ID, epoch, schema.EventCompacted, map[string]any{
 						"compaction_id":      saved.ID,
 						"replaces_up_to_seq": saved.ReplacesUpToSeq,
@@ -336,19 +383,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}
 
 		var prevSeq int64
-		if len(allMsgs) > 0 {
-			prevSeq = allMsgs[len(allMsgs)-1].Seq
+		if len(history) > 0 {
+			prevSeq = history[len(history)-1].Seq
 		}
 
 		maxOut := req.MaxOutputTokens
 		if maxOut <= 0 {
 			maxOut = modelSpec.MaxOutputTokens
-		}
-
-		var meta map[string]string
-		if pendingContinuationToken != "" {
-			meta = map[string]string{"continuation_token": pendingContinuationToken}
-			pendingContinuationToken = ""
 		}
 
 		provReq := provider.Request{
@@ -365,10 +406,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			EnableNativeCache: e.cfg.EnableNativeCache,
 			NativeToolSearch:  useNativeToolSearch,
 			Compaction:        provCompaction,
-			Metadata:          meta,
 		}
 
-		resp, err := p.Stream(runCtx, provReq, func(ch provider.StreamChunk) {
+		emit := func(ch provider.StreamChunk) {
 			heartbeat("stream:" + string(ch.Kind))
 			switch ch.Kind {
 			case provider.DeltaText:
@@ -385,37 +425,54 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			case provider.DeltaHostedToolComplete:
 				e.publishHostedToolEvent(runCtx, th.ID, epoch, ch, "completed")
 			}
-		})
-		if err != nil {
-			if runCtx.Err() != nil {
-				return finishErr("interrupted", runCtx.Err())
+		}
+		recordUsage := func(usage schema.Usage) schema.Usage {
+			if usage.CostUSD == 0 && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
+				usage.CostUSD = modelSpec.EstimateCostUSD(usage)
 			}
+			totalUsage.Add(usage)
+			if usage.InputTokens > 0 {
+				lastInputTokens = usage.InputTokens
+			}
+			e.publishEvent(runCtx, th.ID, epoch, schema.EventUsageUpdated, map[string]any{
+				"input_tokens":          usage.InputTokens,
+				"cached_input_tokens":   usage.CachedInputTokens,
+				"cache_creation_tokens": usage.CacheCreationTokens,
+				"output_tokens":         usage.OutputTokens,
+				"reasoning_tokens":      usage.ReasoningTokens,
+				"cost_usd":              usage.CostUSD,
+			})
+			return usage
+		}
+		resp, err := streamTurnStep(runCtx, p, provReq, emit, recordUsage, func() bool {
+			ok := nextStep()
+			if ok {
+				heartbeat("continuation")
+			}
+			return ok
+		})
+		if runCtx.Err() != nil {
+			return finishErr("interrupted", runCtx.Err())
+		}
+		if err != nil {
 			return finishErr("failed", err)
 		}
-
-		if resp.Usage.CostUSD == 0 && (resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0) {
-			resp.Usage.CostUSD = modelSpec.EstimateCostUSD(resp.Usage)
+		truncated := provider.IsTruncatedStopReason(resp.StopReason)
+		if truncated {
+			resp = partialAssistantResponse(resp)
 		}
-		totalUsage.Add(resp.Usage)
-		if resp.Usage.InputTokens > 0 {
-			lastInputTokens = resp.Usage.InputTokens
-		}
-		e.publishEvent(runCtx, th.ID, epoch, schema.EventUsageUpdated, map[string]any{
-			"input_tokens":          resp.Usage.InputTokens,
-			"cached_input_tokens":   resp.Usage.CachedInputTokens,
-			"cache_creation_tokens": resp.Usage.CacheCreationTokens,
-			"output_tokens":         resp.Usage.OutputTokens,
-			"reasoning_tokens":      resp.Usage.ReasoningTokens,
-			"cost_usd":              resp.Usage.CostUSD,
-		})
 
 		// If the provider performed server-side compaction (e.g. Anthropic
 		// compact-2026-01-12 or OpenAI context_management), persist a durable
 		// checkpoint covering everything prior to this response so future turns
 		// and cross-provider switches remain consistent.
-		savedBlocks, savedNative, serverCompacted := e.persistServerCompaction(runCtx, th, epoch, p, prevSeq, resp, visible)
+		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, epoch, p.WireFormat(), prevSeq, resp, visible)
+		if err != nil {
+			return finishErr("failed", err)
+		}
 		if serverCompacted {
 			compacted = true
+			lastInputTokens = 0
 		}
 
 		if len(savedBlocks) > 0 {
@@ -431,6 +488,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			}
 		}
 
+		if truncated {
+			return finishErr("failed", fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
+		}
+
 		// Collect local tool calls (hosted tools were already executed server-side by the LLM provider).
 		var calls []schema.ContentBlock
 		for _, b := range savedBlocks {
@@ -441,62 +502,66 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 
 		if len(calls) > 0 {
 			heartbeat(fmt.Sprintf("tools:%d", len(calls)))
-			toolCtx := tools.WithConversationImages(runCtx, collectConversationImages(visible, savedBlocks))
+			toolCtx := tools.WithRunControl(runCtx, control)
+			toolCtx = tools.WithConversationImages(toolCtx, collectConversationImages(visible, savedBlocks))
 			if nativeGen, ok := p.(provider.ImageGenerator); ok {
 				toolCtx = tools.WithActiveImageGenerator(toolCtx, nativeGen)
 			}
 			if e.cfg.ImageGenerator != nil {
 				toolCtx = tools.WithFallbackImageGenerator(toolCtx, e.cfg.ImageGenerator)
 			}
-			results := e.executeToolCalls(toolCtx, th.ID, epoch, calls)
-			if _, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
+			results, toolUsage := e.executeToolCalls(toolCtx, th.ID, epoch, calls)
+			totalUsage.Add(toolUsage)
+			// Finish recording any side effects even if the turn was cancelled in the tool batch.
+			saveCtx, stopSaving := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
+			_, err := e.store.AppendMessage(saveCtx, th.ID, schema.Message{
 				TurnEpoch: epoch,
 				Role:      schema.RoleTool,
 				Blocks:    results,
-			}); err != nil {
+			})
+			stopSaving()
+			if runCtx.Err() != nil {
+				return finishErr("interrupted", runCtx.Err())
+			}
+			if err != nil {
 				return finishErr("failed", err)
 			}
 			if steers := active.drainSteers(); len(steers) > 0 {
-				_, _ = e.store.AppendMessage(runCtx, th.ID, schema.Message{
-					TurnEpoch: epoch,
-					Role:      schema.RoleUser,
-					Blocks:    []schema.ContentBlock{{Type: schema.BlockText, Text: strings.Join(steers, "\n")}},
-				})
+				if err := appendUserText(strings.Join(steers, "\n")); err != nil {
+					return finishErr("failed", err)
+				}
 			}
 			continue
 		}
 
-		// Anthropic native pause_after_compaction: append a user resume cue and continue cleanly.
-		if strings.EqualFold(strings.TrimSpace(resp.StopReason), "compaction") {
-			_, _ = e.store.AppendMessage(runCtx, th.ID, schema.Message{
-				TurnEpoch: epoch,
-				Role:      schema.RoleUser,
-				Blocks:    []schema.ContentBlock{{Type: schema.BlockText, Text: "Continue."}},
-			})
+		switch strings.ToLower(strings.TrimSpace(resp.StopReason)) {
+		case "compaction":
+			if !serverCompacted {
+				return finishErr("failed", fmt.Errorf("provider paused for compaction without returning a checkpoint"))
+			}
+			if err := appendUserText("Continue."); err != nil {
+				return finishErr("failed", err)
+			}
 			heartbeat("compaction_resume")
 			continue
-		}
-
-		// Gemini 4 long-decode continuation: resume automatically with continuation token.
-		if tok := strings.TrimSpace(resp.ContinuationToken); tok != "" {
-			pendingContinuationToken = tok
-			heartbeat("continuation")
+		case "pause_turn":
+			heartbeat("provider_resume")
 			continue
 		}
 
 		// If the user steered just as the model finished text output, run one more step.
 		if steers := active.drainSteers(); len(steers) > 0 {
-			_, _ = e.store.AppendMessage(runCtx, th.ID, schema.Message{
-				TurnEpoch: epoch,
-				Role:      schema.RoleUser,
-				Blocks:    []schema.ContentBlock{{Type: schema.BlockText, Text: strings.Join(steers, "\n")}},
-			})
+			if err := appendUserText(strings.Join(steers, "\n")); err != nil {
+				return finishErr("failed", err)
+			}
 			continue
 		}
 
 		th.Status = "idle"
-		_ = e.store.UpdateThread(ctx, th)
-		e.publishEvent(ctx, th.ID, epoch, schema.EventTurnCompleted, map[string]any{
+		if err := e.store.UpdateThread(runCtx, th); err != nil {
+			return finishErr("failed", err)
+		}
+		e.publishEvent(runCtx, th.ID, epoch, schema.EventTurnCompleted, map[string]any{
 			"status": "completed",
 			"steps":  steps,
 		})
@@ -511,73 +576,8 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}, nil
 	}
 
+	if runCtx.Err() != nil {
+		return finishErr("interrupted", runCtx.Err())
+	}
 	return finishErr("failed", fmt.Errorf("turn exceeded maximum step budget (%d)", e.cfg.MaxStepsPerTurn))
-}
-
-func (e *Engine) persistServerCompaction(
-	ctx context.Context,
-	th schema.Thread,
-	epoch int64,
-	p provider.Provider,
-	prevSeq int64,
-	resp provider.Response,
-	visibleBefore []schema.Message,
-) ([]schema.ContentBlock, *schema.NativeEnvelope, bool) {
-	var (
-		compactBlock *schema.ContentBlock
-		remaining    []schema.ContentBlock
-	)
-	for i := range resp.Blocks {
-		if resp.Blocks[i].Type == schema.BlockCompaction && compactBlock == nil {
-			cp := resp.Blocks[i]
-			compactBlock = &cp
-			continue
-		}
-		remaining = append(remaining, resp.Blocks[i])
-	}
-	if compactBlock == nil {
-		return resp.Blocks, resp.Native, false
-	}
-
-	summaryText := strings.TrimSpace(compactBlock.Text)
-	if summaryText == "" {
-		summaryText = compact.BuildFallbackSummary(visibleBefore)
-	}
-	savedCP, err := e.store.SaveCompaction(ctx, schema.CompactionCheckpoint{
-		ThreadID:        th.ID,
-		ReplacesUpToSeq: prevSeq,
-		Provider:        th.Provider,
-		WireFormat:      p.WireFormat(),
-		SummaryText:     summaryText,
-		OpaqueItem:      compactBlock.ProviderOpaque,
-		TokensBefore:    resp.Usage.InputTokens,
-	})
-	if err != nil {
-		return resp.Blocks, resp.Native, false
-	}
-	e.publishEvent(ctx, th.ID, epoch, schema.EventCompacted, map[string]any{
-		"compaction_id":      savedCP.ID,
-		"replaces_up_to_seq": savedCP.ReplacesUpToSeq,
-		"provider_native":    true,
-	})
-
-	var trimmedNative *schema.NativeEnvelope
-	if resp.Native != nil {
-		var keptRaw []json.RawMessage
-		for _, raw := range resp.Native.RawItems {
-			var meta struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(raw, &meta) == nil && meta.Type == "compaction" {
-				continue
-			}
-			keptRaw = append(keptRaw, raw)
-		}
-		if len(keptRaw) > 0 {
-			cp := *resp.Native
-			cp.RawItems = keptRaw
-			trimmedNative = &cp
-		}
-	}
-	return remaining, trimmedNative, true
 }

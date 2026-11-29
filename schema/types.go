@@ -264,6 +264,7 @@ const (
 	EventToolCallDelta      EventType = "tool_delta"
 	EventToolCallResult     EventType = "tool_result"
 	EventHostedToolActivity EventType = "hosted_tool"
+	EventPlanUpdate         EventType = "plan_update"
 	EventCompacted          EventType = "compacted"
 	EventUsageUpdated       EventType = "usage_updated"
 	EventTurnCompleted      EventType = "turn_completed"

@@ -55,6 +55,10 @@ func (w *WorkspaceToolset) outputLimit() int {
 }
 
 func (w *WorkspaceToolset) ensure(ctx context.Context) (executor.Executor, string, error) {
+	return w.attach(ctx, true)
+}
+
+func (w *WorkspaceToolset) attach(ctx context.Context, loadRule bool) (executor.Executor, string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.exec == nil {
@@ -68,7 +72,7 @@ func (w *WorkspaceToolset) ensure(ctx context.Context) (executor.Executor, strin
 		w.exec = ex
 	}
 	var agentsPrefix string
-	if !w.loadedRule {
+	if loadRule && !w.loadedRule {
 		w.loadedRule = true
 		if raw, err := w.exec.ReadFile(ctx, "AGENTS.md"); err == nil && strings.TrimSpace(string(raw)) != "" {
 			agentsPrefix = "<workspace_agents_md>\n" + TruncateUTF8(string(raw), DefaultMaxAgentsMDBytes) + "\n</workspace_agents_md>\n\n"
@@ -128,10 +132,14 @@ func (w *WorkspaceToolset) WriteWorkspaceFile(ctx context.Context, filePath stri
 	return ex.WriteFile(ctx, filePath, data)
 }
 
-// RegisterInto declares the static workspace tools (`exec_command`, `read_file`,
-// `write_file`, `edit_file`, `list_dir`, `view_image`) so tool definitions never
-// mutate mid-turn.
+// RegisterInto declares static workspace tools without attaching the executor.
 func (w *WorkspaceToolset) RegisterInto(reg *Registry) {
+	reg.mu.Lock()
+	reg.workspace = w
+	reg.mu.Unlock()
+	w.registerStructured(reg, editTools, "", nil)
+	w.registerStructured(reg, searchTools, "", nil)
+
 	reg.Register(schema.ToolDef{
 		Name:        "exec_command",
 		Description: "Run a shell command inside the isolated workspace sandbox (/workspace). Lazily attaches the sandbox on first call.",
@@ -234,43 +242,6 @@ func (w *WorkspaceToolset) RegisterInto(reg *Registry) {
 			return "", err
 		}
 		return fmt.Sprintf("%swrote %d bytes to %s", prefix, len(p.Content), p.Path), nil
-	})
-
-	reg.Register(schema.ToolDef{
-		Name:        "edit_file",
-		Description: "Replace an exact target string inside a workspace file.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}`),
-		AlwaysLoad:  true,
-		Category:    "workspace",
-	}, func(ctx context.Context, args json.RawMessage) (string, error) {
-		var p struct {
-			Path    string `json:"path"`
-			OldText string `json:"old_text"`
-			NewText string `json:"new_text"`
-		}
-		if err := json.Unmarshal(args, &p); err != nil {
-			return "", err
-		}
-		if p.OldText == "" {
-			return "", errors.New("old_text must not be empty")
-		}
-		ex, prefix, err := w.ensure(ctx)
-		if err != nil {
-			return "", err
-		}
-		raw, err := ex.ReadFile(ctx, p.Path)
-		if err != nil {
-			return "", err
-		}
-		text := string(raw)
-		if !strings.Contains(text, p.OldText) {
-			return "", fmt.Errorf("old_text not found in %s", p.Path)
-		}
-		updated := strings.Replace(text, p.OldText, p.NewText, 1)
-		if err := ex.WriteFile(ctx, p.Path, []byte(updated)); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%sedited %s", prefix, p.Path), nil
 	})
 
 	reg.Register(schema.ToolDef{
