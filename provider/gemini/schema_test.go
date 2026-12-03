@@ -70,6 +70,11 @@ func TestCleanGeminiSchema(t *testing.T) {
 			}}`,
 		},
 		{
+			name:  "root reference cycle preserves nonrecursive properties",
+			input: `{"properties":{"recurse":{"$ref":"#"},"label":{"type":"string"}}}`,
+			want:  `{"type":"OBJECT","properties":{"recurse":{"type":"STRING"},"label":{"type":"STRING"}}}`,
+		},
+		{
 			name: "allOf merges properties and required before pruning",
 			input: `{
 				"type":"object","properties":{"a":{"type":"integer"},"discard":false},"required":["b","a","b",true],
@@ -86,6 +91,23 @@ func TestCleanGeminiSchema(t *testing.T) {
 			}}`,
 		},
 		{
+			name: "intersections combine unions and overlapping property constraints",
+			input: `{"type":"object","properties":{
+				"choice":{"allOf":[
+					{"anyOf":[{"type":"boolean"},{"type":"string","minLength":2,"enum":["cat","dog"]},{"type":"number","minimum":10}]},
+					{"oneOf":[{"type":"object"},{"type":"string","minLength":3,"enum":["cat","rat"]},{"type":"integer","maximum":50}]}
+				]},
+				"range":{"type":"object","allOf":[
+					{"properties":{"size":{"type":"integer","minimum":1,"maximum":4}}},
+					{"properties":{"size":{"type":"integer","minimum":2,"maximum":5}},"required":["size"]}
+				]}
+			}}`,
+			want: `{"type":"OBJECT","properties":{
+				"choice":{"anyOf":[{"type":"STRING","minLength":3,"enum":["cat"]},{"type":"INTEGER","minimum":10,"maximum":50}]},
+				"range":{"type":"OBJECT","properties":{"size":{"type":"INTEGER","minimum":2,"maximum":4}},"required":["size"]}
+			}}`,
+		},
+		{
 			name: "nested unions flatten and null references become nullable",
 			input: `{"properties":{
 				"single":{"oneOf":[{"$ref":"#/$defs/Null"},{"type":"array"}]},
@@ -94,6 +116,17 @@ func TestCleanGeminiSchema(t *testing.T) {
 			want: `{"type":"OBJECT","properties":{
 				"single":{"type":"ARRAY","items":{"type":"STRING"},"nullable":true},
 				"multiple":{"nullable":true,"anyOf":[{"type":"STRING","enum":["ok"]},{"type":"BOOLEAN"},{"type":"NUMBER"}]}
+			}}`,
+		},
+		{
+			name: "intersection removes incompatible null alternatives and narrows string constants",
+			input: `{"properties":{
+				"nonNull":{"allOf":[{"type":"string"},{"anyOf":[{"const":null},{"type":"string","minLength":1}]}]},
+				"fixed":{"type":["string","number","null"],"const":"yes"}
+			}}`,
+			want: `{"type":"OBJECT","properties":{
+				"nonNull":{"type":"STRING","minLength":1},
+				"fixed":{"type":"STRING","enum":["yes"]}
 			}}`,
 		},
 		{
@@ -175,6 +208,22 @@ func TestCleanGeminiSchemaBoundsReferenceExpansion(t *testing.T) {
 		definitions["node"+strconv.Itoa(i)] = map[string]any{"properties": map[string]any{"left": next, "right": next}}
 	}
 	raw, err := json.Marshal(map[string]any{"$ref": "#/$defs/node0", "$defs": definitions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(cleanGeminiSchema(raw, SurfaceGenerateContent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGeminiSchemaJSON(t, got, `{"type":"OBJECT"}`)
+}
+
+func TestCleanGeminiSchemaBoundsAlternativeExpansion(t *testing.T) {
+	groups := make([]json.RawMessage, 20)
+	for i := range groups {
+		groups[i] = json.RawMessage(`{"anyOf":[{"type":"string"},{"type":"string","minLength":1}]}`)
+	}
+	raw, err := json.Marshal(map[string]any{"allOf": groups})
 	if err != nil {
 		t.Fatal(err)
 	}

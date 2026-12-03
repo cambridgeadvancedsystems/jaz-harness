@@ -233,18 +233,8 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 			tools = append(tools, obj)
 		}
 	}
-	for _, t := range req.Tools {
-		toolObj := map[string]any{
-			"type": "function",
-			"name": t.Name,
-		}
-		if t.Description != "" {
-			toolObj["description"] = t.Description
-		}
-		if parameters := cleanGeminiSchema(t.InputSchema, SurfaceInteractions); parameters != nil {
-			toolObj["parameters"] = parameters
-		}
-		tools = append(tools, toolObj)
+	for _, def := range req.Tools {
+		tools = append(tools, buildGeminiFunction(def, SurfaceInteractions))
 	}
 
 	genCfg := map[string]any{}

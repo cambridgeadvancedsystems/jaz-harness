@@ -184,6 +184,20 @@ func buildGeminiImagePart(img schema.ImageSource) map[string]any {
 	return nil
 }
 
+func buildGeminiFunction(def schema.ToolDef, surface APISurface) map[string]any {
+	decl := map[string]any{"name": def.Name}
+	if surface == SurfaceInteractions {
+		decl["type"] = "function"
+	}
+	if def.Description != "" {
+		decl["description"] = def.Description
+	}
+	if parameters := cleanGeminiSchema(def.InputSchema, surface); parameters != nil {
+		decl["parameters"] = parameters
+	}
+	return decl
+}
+
 func buildGeminiTools(defs []schema.ToolDef, hosted []schema.HostedTool) ([]map[string]any, bool, bool) {
 	var tools []map[string]any
 	hasFunctions := false
@@ -192,17 +206,8 @@ func buildGeminiTools(defs []schema.ToolDef, hosted []schema.HostedTool) ([]map[
 	if len(defs) > 0 {
 		hasFunctions = true
 		decls := make([]map[string]any, 0, len(defs))
-		for _, t := range defs {
-			decl := map[string]any{
-				"name": t.Name,
-			}
-			if t.Description != "" {
-				decl["description"] = t.Description
-			}
-			if parameters := cleanGeminiSchema(t.InputSchema, SurfaceGenerateContent); parameters != nil {
-				decl["parameters"] = parameters
-			}
-			decls = append(decls, decl)
+		for _, def := range defs {
+			decls = append(decls, buildGeminiFunction(def, SurfaceGenerateContent))
 		}
 		tools = append(tools, map[string]any{"functionDeclarations": decls})
 	}
