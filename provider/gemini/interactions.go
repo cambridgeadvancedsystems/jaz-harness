@@ -221,6 +221,15 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 			for k, v := range h.Config {
 				obj[k] = v
 			}
+			if obj["type"] == "function" {
+				raw, err := json.Marshal(obj["parameters"])
+				delete(obj, "parameters")
+				if err == nil {
+					if parameters := cleanGeminiSchema(raw, SurfaceInteractions); parameters != nil {
+						obj["parameters"] = parameters
+					}
+				}
+			}
 			tools = append(tools, obj)
 		}
 	}
@@ -232,12 +241,8 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 		if t.Description != "" {
 			toolObj["description"] = t.Description
 		}
-		if len(bytes.TrimSpace(t.InputSchema)) > 0 {
-			var obj map[string]any
-			if json.Unmarshal(t.InputSchema, &obj) == nil && obj != nil {
-				cleanGeminiSchema(obj)
-				toolObj["parameters"] = obj
-			}
+		if parameters := cleanGeminiSchema(t.InputSchema, SurfaceInteractions); parameters != nil {
+			toolObj["parameters"] = parameters
 		}
 		tools = append(tools, toolObj)
 	}

@@ -39,6 +39,8 @@ All providers speak their vendor's native wire protocol directly. Universal imag
 
 Provider-independent coding tools run through the same tool loop on every provider. Workspace operations are registered lazily and work in-process or over `jaz-exec-server`.
 
+Gemini GenerateContent and Interactions normalize custom function parameters to the Vertex `Schema` field subset. GenerateContent uses ProtoJSON enum names, and Interactions uses lowercase JSON Schema type names.
+
 ## Coding Tools
 
 - `apply_patch` accepts [Codex patch syntax](https://github.com/openai/codex/blob/main/codex-rs/apply-patch/src/lib.rs) for adding, deleting, updating and moving files. It validates every path and hunk before writing, requires unique exact context, and stages writes with rollback on commit errors. Patch paths are workspace-relative. `edit_file` takes `path`, `old_text`, `new_text` and optional `replace_all`, following [Claude Code's exact-edit behavior](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior). Both emit bounded diff previews on `tool_result`.

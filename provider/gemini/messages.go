@@ -1,7 +1,6 @@
 package gemini
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -200,12 +199,8 @@ func buildGeminiTools(defs []schema.ToolDef, hosted []schema.HostedTool) ([]map[
 			if t.Description != "" {
 				decl["description"] = t.Description
 			}
-			if len(bytes.TrimSpace(t.InputSchema)) > 0 {
-				var obj map[string]any
-				if json.Unmarshal(t.InputSchema, &obj) == nil && obj != nil {
-					cleanGeminiSchema(obj)
-					decl["parameters"] = obj
-				}
+			if parameters := cleanGeminiSchema(t.InputSchema, SurfaceGenerateContent); parameters != nil {
+				decl["parameters"] = parameters
 			}
 			decls = append(decls, decl)
 		}
@@ -235,27 +230,14 @@ func buildGeminiTools(defs []schema.ToolDef, hosted []schema.HostedTool) ([]map[
 			appendHosted("codeExecution", h.Config, true)
 		case "x_search", "image_generation", "web_search_preview", "web_search_preview_2025_03_11":
 			continue
+		case "functionDeclarations", "function_declarations":
+			// HostedTool.Config is an object. Function declarations use the ToolDef list.
+			continue
 		default:
 			appendHosted(h.Type, h.Config, false)
 		}
 	}
 	return tools, hasFunctions, hasHosted
-}
-
-func cleanGeminiSchema(obj map[string]any) {
-	delete(obj, "additionalProperties")
-	delete(obj, "$schema")
-	delete(obj, "const")
-	if props, ok := obj["properties"].(map[string]any); ok {
-		for _, v := range props {
-			if child, ok := v.(map[string]any); ok {
-				cleanGeminiSchema(child)
-			}
-		}
-	}
-	if items, ok := obj["items"].(map[string]any); ok {
-		cleanGeminiSchema(items)
-	}
 }
 
 // buildGeminiToolConfig sets functionCallingConfig and enables
