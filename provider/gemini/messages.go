@@ -9,8 +9,8 @@ import (
 )
 
 type geminiContent struct {
-	Role  string           `json:"role"`
-	Parts []map[string]any `json:"parts"`
+	Role  string `json:"role"`
+	Parts []any  `json:"parts"`
 }
 
 func isGemini4Model(model string) bool {
@@ -53,7 +53,7 @@ func mapGeminiThinkingLevel(model, effort string) string {
 // placed ONLY on the first parallel functionCall part (duplicating onto sibling
 // functionCall parts returns HTTP 400 on Gemini 4) and on text parts.
 func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
-	out := make([]any, 0, len(msgs))
+	history := geminiHistory{contents: make([]any, 0, len(msgs))}
 	callNames := make(map[string]string)
 
 	for _, m := range msgs {
@@ -62,10 +62,7 @@ func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
 				callNames[b.CallID] = b.Name
 			}
 		}
-		if m.Native != nil && m.Native.WireFormat == wireFormat && len(m.Native.RawItems) > 0 {
-			for _, raw := range m.Native.RawItems {
-				out = append(out, raw)
-			}
+		if m.Native != nil && m.Native.WireFormat == wireFormat && history.appendNative(m.Native.RawItems) {
 			continue
 		}
 
@@ -73,17 +70,17 @@ func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
 		if m.Role == schema.RoleAssistant {
 			role = "model"
 		}
-		var parts []map[string]any
+		var parts []any
 		attachedFirstFuncSig := false
 
 		for _, b := range m.Blocks {
 			switch b.Type {
 			case schema.BlockCompaction:
-				if b.Text != "" {
+				if strings.TrimSpace(b.Text) != "" {
 					parts = append(parts, map[string]any{"text": b.Text})
 				}
 			case schema.BlockText:
-				if b.Text == "" {
+				if b.Text == "" || (role == "user" && strings.TrimSpace(b.Text) == "") {
 					continue
 				}
 				part := map[string]any{"text": b.Text}
@@ -140,7 +137,7 @@ func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
 						fr["parts"] = frParts
 					}
 				}
-				parts = append(parts, map[string]any{"functionResponse": fr})
+				history.results = append(history.results, map[string]any{"functionResponse": fr})
 			case schema.BlockHostedToolCall, schema.BlockHostedToolResult:
 				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == wireFormat {
 					var obj map[string]any
@@ -150,18 +147,11 @@ func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
 				}
 			}
 		}
-		if len(parts) > 0 {
-			if len(out) > 0 {
-				if prev, ok := out[len(out)-1].(geminiContent); ok && prev.Role == role {
-					prev.Parts = append(prev.Parts, parts...)
-					out[len(out)-1] = prev
-					continue
-				}
-			}
-			out = append(out, geminiContent{Role: role, Parts: parts})
+		if len(parts) != 0 {
+			history.appendContent(role, geminiContent{Role: role, Parts: parts})
 		}
 	}
-	return out
+	return history.finish()
 }
 
 func buildGeminiImagePart(img schema.ImageSource) map[string]any {

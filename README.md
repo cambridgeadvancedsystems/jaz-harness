@@ -41,6 +41,8 @@ Provider-independent coding tools run through the same tool loop on every provid
 
 Gemini GenerateContent and Interactions normalize custom function parameters to the Vertex `Schema` field subset. GenerateContent uses ProtoJSON enum names, and Interactions uses lowercase JSON Schema type names.
 
+Gemini GenerateContent replays signed model content and sends parallel function responses together in their own user content. A steer or other user input starts a separate content, including after cancellation or compaction.
+
 Turns continue until completion or cancellation. Hosts can opt into a model-step budget with a positive `harness.Config.MaxStepsPerTurn`. That budget includes provider continuations and delegated child steps.
 
 ## Coding Tools
