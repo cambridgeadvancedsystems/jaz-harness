@@ -1,66 +1,128 @@
 package gemini
 
 import (
+	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
-// Vertex requires a separate user content for function responses. A user
-// content containing results followed by text can be rejected as a model turn.
-// Only adjacent results are batched, so new input extends the encoded history.
-type geminiHistory struct {
-	contents []any
-	lastRole string
-	results  []any
+type geminiContent struct {
+	Role  string `json:"role"`
+	Parts []any  `json:"parts"`
+
+	native  json.RawMessage
+	results []geminiResult
 }
 
-func (h *geminiHistory) flushResults() {
-	if len(h.results) == 0 {
-		return
+type geminiResult struct {
+	part  any
+	order int
+}
+
+type geminiHistory []geminiContent
+
+func (h *geminiHistory) appendMessage(contents []geminiContent) {
+	if len(contents) != 0 && contents[0].Role == "model" {
+		// Recreate the same continuation if a later replay includes the model
+		// reply it prompted. Native shards in one message are a single reply.
+		h.ensureUserTurn()
 	}
-	h.contents = append(h.contents, geminiContent{Role: "user", Parts: h.results})
-	h.lastRole = "user"
-	h.results = nil
+	for _, content := range contents {
+		// Parallel responses belong in one user content. Other inputs
+		// extend the history without rewriting an already sent content.
+		if n := len(*h); n != 0 && len(content.results) != 0 && len((*h)[n-1].results) != 0 {
+			prev := &(*h)[n-1]
+			prev.results = append(prev.results, content.results...)
+			prev.native = nil
+			continue
+		}
+		*h = append(*h, content)
+	}
 }
 
-func (h *geminiHistory) appendContent(role string, content any) {
-	h.flushResults()
-	h.contents = append(h.contents, content)
-	h.lastRole = role
+func (h *geminiHistory) ensureUserTurn() {
+	if n := len(*h); n != 0 && (*h)[n-1].Role == "model" {
+		*h = append(*h, geminiContent{
+			Role:  "user",
+			Parts: []any{map[string]string{"text": "Please continue."}},
+		})
+	}
 }
 
-func (h *geminiHistory) appendNative(items []json.RawMessage) bool {
-	replayed := false
+func (h geminiHistory) wireContents() []any {
+	contents := make([]any, 0, len(h))
+	for _, content := range h {
+		if content.native != nil {
+			contents = append(contents, content.native)
+			continue
+		}
+		if len(content.results) != 0 {
+			content.Parts = geminiResultParts(content.results)
+		}
+		contents = append(contents, content)
+	}
+	return contents
+}
+
+func geminiResultParts(results []geminiResult) []any {
+	// Recovery can append a missing result after a later result was saved.
+	// Restore the call order when every result has a known call position.
+	if len(results) > 1 && !slices.ContainsFunc(results, func(r geminiResult) bool { return r.order == 0 }) {
+		slices.SortStableFunc(results, func(a, b geminiResult) int { return cmp.Compare(a.order, b.order) })
+	}
+	parts := make([]any, 0, len(results))
+	for _, result := range results {
+		parts = append(parts, result.part)
+	}
+	return parts
+}
+
+func nativeGeminiContents(items []json.RawMessage, calls map[string]geminiCall) []geminiContent {
+	var contents []geminiContent
 	for _, raw := range items {
-		var item struct {
+		var content struct {
 			Role  string            `json:"role"`
 			Parts []json.RawMessage `json:"parts"`
 		}
-		if json.Unmarshal(raw, &item) != nil || len(item.Parts) == 0 {
+		if json.Unmarshal(raw, &content) != nil || len(content.Parts) == 0 {
 			continue
 		}
-		switch item.Role {
+		switch content.Role {
 		case "model":
-			h.appendContent(item.Role, raw)
-			replayed = true
+			contents = append(contents, geminiContent{Role: "model", native: raw})
 		case "user":
-			if h.appendNativeUser(raw, item.Parts) {
-				replayed = true
+			input, results := splitNativeGeminiUser(content.Parts, calls)
+			if len(results) != 0 {
+				contents = append(contents, geminiContent{Role: "user", results: results})
+			}
+			if len(input) != 0 {
+				contents = append(contents, geminiContent{Role: "user", Parts: input})
+			}
+			if len(results) == len(content.Parts) || len(input) == len(content.Parts) {
+				contents[len(contents)-1].native = raw
 			}
 		}
 	}
-	return replayed
+	return contents
 }
 
-func (h *geminiHistory) appendNativeUser(raw json.RawMessage, parts []json.RawMessage) bool {
-	var input, results []any
+func splitNativeGeminiUser(parts []json.RawMessage, calls map[string]geminiCall) (input []any, results []geminiResult) {
 	for _, part := range parts {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(part, &fields) != nil || len(fields) == 0 {
 			continue
 		}
-		if fields["functionResponse"] != nil || fields["function_response"] != nil {
-			results = append(results, part)
+		response := fields["functionResponse"]
+		if response == nil {
+			response = fields["function_response"]
+		}
+		if response != nil {
+			var ref struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(response, &ref)
+			results = append(results, geminiResult{part: part, order: calls[ref.ID].order})
 			continue
 		}
 		if len(fields) == 1 && fields["text"] != nil {
@@ -71,24 +133,5 @@ func (h *geminiHistory) appendNativeUser(raw json.RawMessage, parts []json.RawMe
 		}
 		input = append(input, part)
 	}
-	h.results = append(h.results, results...)
-	if len(input) == len(parts) {
-		h.appendContent("user", raw)
-	} else if len(input) != 0 {
-		h.appendContent("user", geminiContent{Role: "user", Parts: input})
-	}
-	return len(input)+len(results) != 0
-}
-
-func (h *geminiHistory) finish() []any {
-	h.flushResults()
-	if h.lastRole == "model" {
-		// A resume without new input can end on durable model output. Keep
-		// that output intact and make the continuation request-local.
-		h.appendContent("user", geminiContent{
-			Role:  "user",
-			Parts: []any{map[string]any{"text": "Please continue."}},
-		})
-	}
-	return h.contents
+	return input, results
 }

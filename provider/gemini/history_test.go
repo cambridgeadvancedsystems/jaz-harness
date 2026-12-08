@@ -65,6 +65,15 @@ func TestGenerateContentReplay(t *testing.T) {
 			want: []string{signed, results, steer},
 		},
 		{
+			name: "intact native results preserve their wire representation",
+			tail: []schema.Message{
+				native(schema.RoleAssistant, signed),
+				native(schema.RoleTool, `{"parts":[`+first+`,`+second+`],"role":"user"}`),
+				user("Focus on tests"),
+			},
+			want: []string{signed, `{"parts":[` + first + `,` + second + `],"role":"user"}`, steer},
+		},
+		{
 			name: "image input after tool results",
 			tail: []schema.Message{
 				native(schema.RoleAssistant, signed),

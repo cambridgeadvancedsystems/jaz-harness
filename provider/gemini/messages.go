@@ -8,11 +8,6 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
 
-type geminiContent struct {
-	Role  string `json:"role"`
-	Parts []any  `json:"parts"`
-}
-
 func isGemini4Model(model string) bool {
 	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "google/"))
 	return strings.HasPrefix(norm, "gemini-4")
@@ -53,105 +48,128 @@ func mapGeminiThinkingLevel(model, effort string) string {
 // placed ONLY on the first parallel functionCall part (duplicating onto sibling
 // functionCall parts returns HTTP 400 on Gemini 4) and on text parts.
 func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
-	history := geminiHistory{contents: make([]any, 0, len(msgs))}
-	callNames := make(map[string]string)
+	history := make(geminiHistory, 0, len(msgs))
+	calls := make(map[string]geminiCall)
 
 	for _, m := range msgs {
-		for _, b := range m.Blocks {
-			if b.Type == schema.BlockToolCall && b.CallID != "" && b.Name != "" {
-				callNames[b.CallID] = b.Name
+		for i, b := range m.Blocks {
+			if b.Type == schema.BlockToolCall && b.CallID != "" {
+				calls[b.CallID] = geminiCall{name: b.Name, order: i + 1}
 			}
 		}
-		if m.Native != nil && m.Native.WireFormat == wireFormat && history.appendNative(m.Native.RawItems) {
-			continue
+		var contents []geminiContent
+		if m.Native != nil && m.Native.WireFormat == wireFormat {
+			contents = nativeGeminiContents(m.Native.RawItems, calls)
 		}
-
-		role := "user"
-		if m.Role == schema.RoleAssistant {
-			role = "model"
+		if len(contents) == 0 {
+			contents = canonicalGeminiContents(m, wireFormat, calls)
 		}
-		var parts []any
-		attachedFirstFuncSig := false
+		history.appendMessage(contents)
+	}
+	history.ensureUserTurn()
+	return history.wireContents()
+}
 
-		for _, b := range m.Blocks {
-			switch b.Type {
-			case schema.BlockCompaction:
-				if strings.TrimSpace(b.Text) != "" {
-					parts = append(parts, map[string]any{"text": b.Text})
-				}
-			case schema.BlockText:
-				if b.Text == "" || (role == "user" && strings.TrimSpace(b.Text) == "") {
-					continue
-				}
-				part := map[string]any{"text": b.Text}
-				if b.ThoughtSignBlob != "" {
-					part["thoughtSignature"] = b.ThoughtSignBlob
-				}
-				parts = append(parts, part)
-			case schema.BlockImage:
-				if b.Image != nil {
-					if imgPart := buildGeminiImagePart(*b.Image); imgPart != nil {
-						if b.Text != "" && m.Role == schema.RoleAssistant {
-							parts = append(parts, map[string]any{"text": "[Generated image prompt: " + b.Text + "]"})
-						}
-						parts = append(parts, imgPart)
+type geminiCall struct {
+	name  string
+	order int
+}
+
+func canonicalGeminiContents(m schema.Message, wireFormat string, calls map[string]geminiCall) []geminiContent {
+	role := "user"
+	if m.Role == schema.RoleAssistant {
+		role = "model"
+	}
+	var parts []any
+	var results []geminiResult
+	attachedFirstFuncSig := false
+
+	for _, b := range m.Blocks {
+		switch b.Type {
+		case schema.BlockCompaction:
+			if strings.TrimSpace(b.Text) != "" {
+				parts = append(parts, map[string]any{"text": b.Text})
+			}
+		case schema.BlockText:
+			if b.Text == "" || (role == "user" && strings.TrimSpace(b.Text) == "") {
+				continue
+			}
+			part := map[string]any{"text": b.Text}
+			if b.ThoughtSignBlob != "" {
+				part["thoughtSignature"] = b.ThoughtSignBlob
+			}
+			parts = append(parts, part)
+		case schema.BlockImage:
+			if b.Image != nil {
+				if imgPart := buildGeminiImagePart(*b.Image); imgPart != nil {
+					if b.Text != "" && m.Role == schema.RoleAssistant {
+						parts = append(parts, map[string]any{"text": "[Generated image prompt: " + b.Text + "]"})
 					}
-				}
-			case schema.BlockToolCall:
-				fc := map[string]any{
-					"name": b.Name,
-					"args": provider.DecodeToolArgsObject(b.Arguments),
-				}
-				if b.CallID != "" {
-					fc["id"] = b.CallID
-				}
-				part := map[string]any{"functionCall": fc}
-				if b.ThoughtSignBlob != "" && !attachedFirstFuncSig {
-					part["thoughtSignature"] = b.ThoughtSignBlob
-					attachedFirstFuncSig = true
-				}
-				parts = append(parts, part)
-			case schema.BlockToolResult:
-				name := b.Name
-				if name == "" {
-					name = callNames[b.CallID]
-				}
-				if name == "" {
-					name = "tool"
-				}
-				fr := map[string]any{
-					"name":     name,
-					"response": map[string]any{"result": b.Output, "is_error": b.IsError},
-				}
-				if b.CallID != "" {
-					fr["id"] = b.CallID
-				}
-				if len(b.Images) > 0 {
-					var frParts []map[string]any
-					for _, img := range b.Images {
-						if imgPart := buildGeminiImagePart(img); imgPart != nil {
-							frParts = append(frParts, imgPart)
-						}
-					}
-					if len(frParts) > 0 {
-						fr["parts"] = frParts
-					}
-				}
-				history.results = append(history.results, map[string]any{"functionResponse": fr})
-			case schema.BlockHostedToolCall, schema.BlockHostedToolResult:
-				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == wireFormat {
-					var obj map[string]any
-					if json.Unmarshal(b.ProviderOpaque, &obj) == nil && obj != nil {
-						parts = append(parts, obj)
-					}
+					parts = append(parts, imgPart)
 				}
 			}
-		}
-		if len(parts) != 0 {
-			history.appendContent(role, geminiContent{Role: role, Parts: parts})
+		case schema.BlockToolCall:
+			fc := map[string]any{
+				"name": b.Name,
+				"args": provider.DecodeToolArgsObject(b.Arguments),
+			}
+			if b.CallID != "" {
+				fc["id"] = b.CallID
+			}
+			part := map[string]any{"functionCall": fc}
+			if b.ThoughtSignBlob != "" && !attachedFirstFuncSig {
+				part["thoughtSignature"] = b.ThoughtSignBlob
+				attachedFirstFuncSig = true
+			}
+			parts = append(parts, part)
+		case schema.BlockToolResult:
+			call := calls[b.CallID]
+			name := b.Name
+			if name == "" {
+				name = call.name
+			}
+			if name == "" {
+				name = "tool"
+			}
+			fr := map[string]any{
+				"name":     name,
+				"response": map[string]any{"result": b.Output, "is_error": b.IsError},
+			}
+			if b.CallID != "" {
+				fr["id"] = b.CallID
+			}
+			if len(b.Images) > 0 {
+				var frParts []map[string]any
+				for _, img := range b.Images {
+					if imgPart := buildGeminiImagePart(img); imgPart != nil {
+						frParts = append(frParts, imgPart)
+					}
+				}
+				if len(frParts) > 0 {
+					fr["parts"] = frParts
+				}
+			}
+			results = append(results, geminiResult{
+				part:  map[string]any{"functionResponse": fr},
+				order: call.order,
+			})
+		case schema.BlockHostedToolCall, schema.BlockHostedToolResult:
+			if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == wireFormat {
+				var obj map[string]any
+				if json.Unmarshal(b.ProviderOpaque, &obj) == nil && obj != nil {
+					parts = append(parts, obj)
+				}
+			}
 		}
 	}
-	return history.finish()
+	var contents []geminiContent
+	if len(results) != 0 {
+		contents = append(contents, geminiContent{Role: "user", results: results})
+	}
+	if len(parts) != 0 {
+		contents = append(contents, geminiContent{Role: role, Parts: parts})
+	}
+	return contents
 }
 
 func buildGeminiImagePart(img schema.ImageSource) map[string]any {

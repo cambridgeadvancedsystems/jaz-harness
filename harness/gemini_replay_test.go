@@ -133,7 +133,7 @@ func TestVertexSteerAtToolBoundary(t *testing.T) {
 }
 
 func TestVertexColdResumeAndCompaction(t *testing.T) {
-	for _, phase := range []string{"after durable results", "after interrupted call", "after trailing signed text", "after compaction"} {
+	for _, phase := range []string{"after durable results", "after interrupted call", "after partial results", "after trailing signed text", "after compaction"} {
 		t.Run(phase, func(t *testing.T) {
 			wire := &vertexReplay{}
 			dir := t.TempDir()
@@ -173,9 +173,19 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 				appendMessage(schema.RoleAssistant, []schema.ContentBlock{modelText("Done")}, signedReply)
 			} else {
 				wantNative = signedCall
-				appendMessage(schema.RoleAssistant, []schema.ContentBlock{modelTool("call-1", "read", "{}")}, signedCall)
+				calls := []schema.ContentBlock{modelTool("call-1", "read", "{}")}
+				if phase == "after partial results" {
+					calls = append(calls, modelTool("call-2", "read", "{}"))
+					wantNative += `,{"functionCall":{"name":"read","args":{},"id":"call-2"}}`
+				}
+				appendMessage(schema.RoleAssistant, calls, wantNative)
 				wantTail = "Interrupted before a durable result was saved."
-				if phase != "after interrupted call" {
+				switch phase {
+				case "after partial results":
+					appendMessage(schema.RoleTool, []schema.ContentBlock{
+						{Type: schema.BlockToolResult, CallID: "call-2", Name: "read", Output: "Second result saved"},
+					}, "")
+				case "after durable results", "after compaction":
 					wantTail = "Saved tool result"
 					appendMessage(schema.RoleTool, []schema.ContentBlock{
 						{Type: schema.BlockToolResult, CallID: "call-1", Name: "read", Output: wantTail},
@@ -214,8 +224,24 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 			if wantNative != "" && !bytes.Contains(last[1], []byte(wantNative)) {
 				t.Fatalf("cold resume lost native signature: %s", last[1])
 			}
+			if phase == "after partial results" {
+				results := last[len(last)-1]
+				first := bytes.Index(results, []byte(`"id":"call-1"`))
+				second := bytes.Index(results, []byte(`"id":"call-2"`))
+				if first < 0 || second <= first || !bytes.Contains(results, []byte("Second result saved")) {
+					t.Fatalf("recovered tool batch is out of order: %s", results)
+				}
+			}
 			if phase == "after compaction" && (len(last) != 2 || !bytes.Contains(last[0], []byte("Summary of the old context"))) {
 				t.Fatalf("resume did not use the durable checkpoint: %s", last)
+			}
+			if phase == "after trailing signed text" {
+				wire.replies = append(wire.replies, vertexChunk(signedReply, "STOP"))
+				followup, err := open().RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Follow up"})
+				if err != nil || followup.Status != "completed" {
+					t.Fatalf("follow-up after recovery = %+v, %v", followup, err)
+				}
+				assertVertexPrefix(t, last, wire.requests[len(wire.requests)-1])
 			}
 		})
 	}
