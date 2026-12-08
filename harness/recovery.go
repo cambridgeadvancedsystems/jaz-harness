@@ -2,33 +2,151 @@ package harness
 
 import (
 	"context"
+	"fmt"
+
+	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/cambridgeadvancedsystems/jaz-harness/store"
 )
 
-// loadTurnHistory closes an interrupted tool batch before a new user message
-// is appended. Recovery records missing results without replaying side effects.
-func (e *Engine) loadTurnHistory(ctx context.Context, threadID string, epoch int64, scope string) ([]schema.Message, int64, error) {
-	messages, err := e.store.ListMessages(ctx, threadID, 0)
-	if err != nil {
-		return nil, 0, err
+// turnJournal owns the authorized history cursor and the committed
+// checkpoint. Every provider-facing append goes through this boundary.
+type turnJournal struct {
+	store       store.Store
+	threadID    string
+	epoch       int64
+	scope       string
+	wireFormat  string
+	messages    []schema.Message
+	excludedSeq int64
+	checkpoint  *schema.CompactionCheckpoint
+}
+
+func (e *Engine) openJournal(ctx context.Context, th schema.Thread, wireFormat, authorizationScope string) (*turnJournal, error) {
+	j := &turnJournal{
+		store: e.store, threadID: th.ID, epoch: th.TurnEpoch,
+		scope: historyScope(th.ID, authorizationScope), wireFormat: wireFormat,
 	}
-	messages, excluded := authorizedHistory(messages, scope)
-	missing := missingToolResults(messages)
+	msgs, err := j.store.ListMessages(ctx, j.threadID, 0)
+	if err != nil {
+		return nil, err
+	}
+	j.messages, j.excludedSeq = authorizedHistory(msgs, j.scope)
+	if err := j.refreshCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+func (j *turnJournal) refreshCheckpoint(ctx context.Context) error {
+	cp, found, err := j.store.LatestCompaction(ctx, j.threadID)
+	if err != nil {
+		return fmt.Errorf("read latest compaction checkpoint: %w", err)
+	}
+	var visible *schema.CompactionCheckpoint
+	if found {
+		visible = authorizedCheckpoint(&cp, j.scope, j.excludedSeq)
+	}
+	if prior := j.checkpoint; prior != nil && (visible == nil ||
+		visible.CompactionSeq < prior.CompactionSeq || visible.ReplacesUpToSeq < prior.ReplacesUpToSeq) {
+		return fmt.Errorf("committed compaction checkpoint moved backward")
+	}
+	j.checkpoint = visible
+	return nil
+}
+
+func (j *turnJournal) lastSeq() int64 {
+	if len(j.messages) == 0 {
+		return j.excludedSeq
+	}
+	return j.messages[len(j.messages)-1].Seq
+}
+
+func (j *turnJournal) visible() []schema.Message {
+	return compact.ApplyCheckpoint(j.checkpoint, j.messages, j.wireFormat)
+}
+
+func (j *turnJournal) refresh(ctx context.Context) error {
+	if err := j.refreshCheckpoint(ctx); err != nil {
+		return err
+	}
+	return j.refreshMessages(ctx)
+}
+
+func (j *turnJournal) refreshMessages(ctx context.Context) error {
+	appended, err := j.store.ListMessages(ctx, j.threadID, j.lastSeq())
+	if err != nil {
+		return err
+	}
+	for _, msg := range appended {
+		if msg.HistoryScope != j.scope {
+			return fmt.Errorf("history authorization scope changed during the turn")
+		}
+	}
+	j.messages = append(j.messages, appended...)
+	return nil
+}
+
+func (j *turnJournal) append(ctx context.Context, msg schema.Message) error {
+	msg.TurnEpoch, msg.HistoryScope = j.epoch, j.scope
+	saved, err := j.store.AppendMessage(ctx, j.threadID, msg)
+	if err != nil {
+		return err
+	}
+	if saved.HistoryScope != j.scope {
+		return fmt.Errorf("store did not preserve the history authorization scope")
+	}
+	if saved.Seq > j.lastSeq()+1 {
+		return j.refreshMessages(ctx)
+	}
+	if saved.Seq > j.lastSeq() {
+		j.messages = append(j.messages, saved)
+	}
+	return nil
+}
+
+func (j *turnJournal) appendUser(ctx context.Context, blocks []schema.ContentBlock) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	return j.append(ctx, schema.Message{Role: schema.RoleUser, Blocks: blocks})
+}
+
+// Recovery closes only a pending batch in the visible, uncompacted history.
+func (j *turnJournal) repairInterruptedTools(ctx context.Context) error {
+	missing := missingToolResults(j.visible())
 	if len(missing) == 0 {
-		return messages, excluded, nil
+		return nil
 	}
-	repaired, err := e.store.AppendMessage(ctx, threadID, schema.Message{
-		TurnEpoch:    epoch,
-		HistoryScope: scope,
-		Role:         schema.RoleTool,
-		Blocks:       missing,
-	})
+	return j.append(ctx, schema.Message{Role: schema.RoleTool, Blocks: missing})
+}
+
+func (j *turnJournal) commit(ctx context.Context, cp schema.CompactionCheckpoint) (schema.CompactionCheckpoint, error) {
+	cp.HistoryScope = j.scope
+	saved, err := j.store.SaveCompaction(ctx, cp)
 	if err != nil {
-		return nil, 0, err
+		return schema.CompactionCheckpoint{}, err
 	}
-	return append(messages, repaired), excluded, nil
+	if saved.HistoryScope != j.scope || saved.ReplacesUpToSeq != cp.ReplacesUpToSeq {
+		return schema.CompactionCheckpoint{}, fmt.Errorf("store returned a different compaction boundary")
+	}
+	j.checkpoint = &saved
+	return saved, nil
+}
+
+func (j *turnJournal) priorSampledThrough() int64 {
+	for i := len(j.messages) - 1; i >= 0; i-- {
+		msg := j.messages[i]
+		if j.checkpoint != nil && msg.Seq <= j.checkpoint.ReplacesUpToSeq {
+			break
+		}
+		if msg.Role == schema.RoleAssistant {
+			return msg.SampledThroughSeq
+		}
+	}
+	return 0
 }
 
 // A revised authorization scope starts a new history boundary. Only the

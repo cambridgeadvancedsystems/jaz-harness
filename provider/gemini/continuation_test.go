@@ -137,3 +137,28 @@ func TestGeminiMissingIDsAndNativePartOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateContentKeepsDistinctSignedTextParts(t *testing.T) {
+	first := `{"candidates":[{"content":{"parts":[{"text":"first ","thought":true}]}}]}`
+	second := `{"candidates":[{"content":{"parts":[{"text":"thought","thought":true,"thoughtSignature":"one"}]}}]}`
+	third := `{"candidates":[{"content":{"parts":[{"text":"next thought","thought":true,"thoughtSignature":"two"},{"text":"answer","partMetadata":{"origin":"replay"}},{"thoughtSignature":"three"}]},"finishReason":"STOP"}]}`
+	wire := "data: " + first + "\n\ndata: " + second + "\n\ndata: " + third + "\n\n"
+	out, err := parseGeminiSSE(strings.NewReader(wire), "vertex", DefaultModel, "request", nil)
+	if err != nil || len(out.Native.RawItems) != 1 {
+		t.Fatalf("native stream: %+v / %v", out, err)
+	}
+	var model struct {
+		Parts []json.RawMessage `json:"parts"`
+	}
+	if err := json.Unmarshal(out.Native.RawItems[0], &model); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Blocks) != 3 || out.Blocks[2].ThoughtSignBlob != "three" ||
+		len(model.Parts) != 3 || !bytes.Contains(model.Parts[0], []byte(`"text":"first thought"`)) ||
+		!bytes.Contains(model.Parts[0], []byte(`"thoughtSignature":"one"`)) ||
+		!bytes.Contains(model.Parts[1], []byte(`"thoughtSignature":"two"`)) ||
+		!bytes.Contains(model.Parts[2], []byte(`"partMetadata":{"origin":"replay"}`)) ||
+		!bytes.Contains(model.Parts[2], []byte(`"thoughtSignature":"three"`)) {
+		t.Fatalf("signed parts collapsed or lost native fields: %s", model.Parts)
+	}
+}

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -73,78 +74,51 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 	return next
 }
 
-func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, epoch int64, wireFormat, scope string, prevSeq int64, resp provider.Response, visibleBefore []schema.Message) ([]schema.ContentBlock, *schema.NativeEnvelope, bool, error) {
-	var compacted, remaining []schema.ContentBlock
-	for _, block := range resp.Blocks {
-		if block.Type == schema.BlockCompaction {
-			compacted = append(compacted, block)
-		} else {
-			remaining = append(remaining, block)
+func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, journal *turnJournal, prevSeq int64, resp provider.Response, visibleBefore []schema.Message) ([]schema.ContentBlock, *schema.NativeEnvelope, bool, error) {
+	// The latest checkpoint covers everything before it, including items
+	// produced earlier in the same provider response.
+	for i := len(resp.Blocks) - 1; i >= 0; i-- {
+		block := resp.Blocks[i]
+		if block.Type != schema.BlockCompaction {
+			continue
 		}
+		checkpoint := schema.CompactionCheckpoint{
+			ThreadID: th.ID, ReplacesUpToSeq: prevSeq, Provider: th.Provider, WireFormat: journal.wireFormat,
+			SummaryText: strings.TrimSpace(block.Text), OpaqueItem: block.ProviderOpaque, TokensBefore: resp.Usage.InputTokens,
+		}
+		if checkpoint.SummaryText == "" {
+			checkpoint.SummaryText = compact.BuildFallbackSummary(visibleBefore)
+		}
+		if resp.Native != nil {
+			checkpoint.ReplayScope = resp.Native.ReplayScope
+		}
+		saved, err := journal.commit(ctx, checkpoint)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("save provider compaction checkpoint: %w", err)
+		}
+		e.publishEvent(ctx, th.ID, th.TurnEpoch, schema.EventCompacted, map[string]any{
+			"compaction_id": saved.ID, "replaces_up_to_seq": saved.ReplacesUpToSeq, "provider_native": true,
+		})
+		return resp.Blocks[i+1:], postCompactionNative(resp.Native, block.ProviderOpaque), true, nil
 	}
-	if len(compacted) == 0 {
-		return resp.Blocks, resp.Native, false, nil
-	}
+	return resp.Blocks, resp.Native, false, nil
+}
 
-	var opaque []json.RawMessage
-	var summaries []string
-	for _, block := range compacted {
-		if summary := strings.TrimSpace(block.Text); summary != "" {
-			summaries = append(summaries, summary)
-		}
-		if len(block.ProviderOpaque) > 0 {
-			opaque = append(opaque, block.ProviderOpaque)
-		}
+func postCompactionNative(native *schema.NativeEnvelope, marker json.RawMessage) *schema.NativeEnvelope {
+	if native == nil || len(marker) == 0 {
+		return nil
 	}
-	summary := strings.Join(summaries, "\n\n")
-	if summary == "" {
-		summary = compact.BuildFallbackSummary(visibleBefore)
-	}
-	checkpoint := schema.CompactionCheckpoint{
-		ThreadID:        th.ID,
-		HistoryScope:    scope,
-		ReplacesUpToSeq: prevSeq,
-		Provider:        th.Provider,
-		WireFormat:      wireFormat,
-		SummaryText:     summary,
-		OpaqueItems:     opaque,
-		TokensBefore:    resp.Usage.InputTokens,
-	}
-	if resp.Native != nil {
-		checkpoint.ReplayScope = resp.Native.ReplayScope
-	}
-	if len(opaque) > 0 {
-		checkpoint.OpaqueItem = opaque[0]
-	}
-	saved, err := e.store.SaveCompaction(ctx, checkpoint)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("save provider compaction checkpoint: %w", err)
-	}
-	e.publishEvent(ctx, th.ID, epoch, schema.EventCompacted, map[string]any{
-		"compaction_id":      saved.ID,
-		"replaces_up_to_seq": saved.ReplacesUpToSeq,
-		"provider_native":    true,
-	})
-
-	var trimmedNative *schema.NativeEnvelope
-	if resp.Native != nil {
-		var keptRaw []json.RawMessage
-		for _, raw := range resp.Native.RawItems {
-			var meta struct {
-				Type string `json:"type"`
+	for i := len(native.RawItems) - 1; i >= 0; i-- {
+		if bytes.Equal(native.RawItems[i], marker) {
+			if i+1 == len(native.RawItems) {
+				return nil
 			}
-			if json.Unmarshal(raw, &meta) == nil && meta.Type == "compaction" {
-				continue
-			}
-			keptRaw = append(keptRaw, raw)
-		}
-		if len(keptRaw) > 0 {
-			cp := *resp.Native
-			cp.RawItems = keptRaw
-			trimmedNative = &cp
+			tail := *native
+			tail.RawItems = native.RawItems[i+1:]
+			return &tail
 		}
 	}
-	return remaining, trimmedNative, true, nil
+	return nil
 }
 
 func partialAssistantResponse(resp provider.Response) provider.Response {

@@ -140,7 +140,7 @@ func TestOpenAIAndCodexOAuthNativeWireAndCompaction(t *testing.T) {
 	}
 }
 
-func TestOpenAICompactStripsConfigurationUpdateAndContextManagement(t *testing.T) {
+func TestOpenAICompactPreservesConfigurationUpdateAndContextManagement(t *testing.T) {
 	var streamReqBody string
 	var compactReqBody string
 
@@ -207,11 +207,11 @@ func TestOpenAICompactStripsConfigurationUpdateAndContextManagement(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(compactReqBody, "configuration_update") || !strings.Contains(compactReqBody, "kept") {
-		t.Fatalf("compact request must strip configuration_update items: %s", compactReqBody)
+	if !strings.Contains(compactReqBody, "configuration_update") || !strings.Contains(compactReqBody, "kept") {
+		t.Fatalf("compact request lost the ordered configuration update: %s", compactReqBody)
 	}
-	if len(res.OpaqueItems) != 1 || !strings.Contains(string(res.OpaqueItem), "enc_keep") {
-		t.Fatalf("compact output must strip configuration_update and keep compaction item: %+v", res.OpaqueItems)
+	if len(res.OpaqueItems) != 3 || !strings.Contains(string(res.OpaqueItem), "enc_keep") {
+		t.Fatalf("compact output lost returned context items: %+v", res.OpaqueItems)
 	}
 }
 

@@ -193,3 +193,19 @@ func TestResponsesAffinityAcrossRoutesAndModels(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactRejectsAWindowWithoutAnEncryptedCheckpoint(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"usage":{"input_tokens":30,"output_tokens":1},"output":[
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"retained input"}]},
+			{"type":"compaction","encrypted_content":""}
+		]}`)
+	}))
+	defer server.Close()
+	client := New(Config{BaseURL: server.URL, HTTPClient: server.Client()})
+	result, err := client.Compact(t.Context(), provider.CompactRequest{Model: DefaultModel})
+	if err == nil || len(result.OpaqueItems) != 0 || len(result.OpaqueItem) != 0 ||
+		len(result.Requests) != 1 || result.Requests[0].Usage.InputTokens != 30 {
+		t.Fatalf("invalid remote compact response accepted or unmetered: %+v / %v", result, err)
+	}
+}

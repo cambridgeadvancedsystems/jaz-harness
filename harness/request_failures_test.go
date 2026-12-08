@@ -44,7 +44,9 @@ func TestTurnAccountsForTwoSuccessfulStepsAndFailedStream(t *testing.T) {
 		toolInvocations++
 		return "committed results", nil
 	})
-	e, th := openAIHarness(t, store.NewMemoryStore(), srv, harness.Config{}, reg)
+	e, th := openAIHarness(t, store.NewMemoryStore(), srv, harness.Config{
+		AutoCompact: true, CompactionConfig: compact.Config{AutoCompactTokenLimit: 1},
+	}, reg)
 	result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "start"})
 	if err == nil || result.Status != "failed" || result.Steps != 3 || len(result.Requests) != 3 || toolInvocations != 2 ||
 		result.Usage.InputTokens != 25 || result.Usage.OutputTokens != 5 {
@@ -227,9 +229,15 @@ func TestVertexInterruptedSyntheticTailSurvivesSteer(t *testing.T) {
 type faultCheckpointStore struct {
 	store.Store
 	readErr, saveErr error
+	hideAfterFirst   bool
+	reads            int
 }
 
 func (s *faultCheckpointStore) LatestCompaction(ctx context.Context, threadID string) (schema.CompactionCheckpoint, bool, error) {
+	s.reads++
+	if s.hideAfterFirst && s.reads > 1 {
+		return schema.CompactionCheckpoint{}, false, nil
+	}
 	if s.readErr != nil {
 		return schema.CompactionCheckpoint{}, false, s.readErr
 	}

@@ -331,58 +331,10 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, em
 		continuationToken string
 		usage             schema.Usage
 		input             geminiUsageInput
-		nativeParts       []json.RawMessage
-		canonical         []schema.ContentBlock
-		textBuf           strings.Builder
-		textSig           string
-		thoughtBuf        strings.Builder
-		thoughtSig        string
 		citations         []schema.Citation
 		seenCits          = map[string]bool{}
 	)
-
-	flushText := func() {
-		if textBuf.Len() == 0 && textSig == "" {
-			return
-		}
-		text := textBuf.String()
-		partMap := map[string]any{"text": text}
-		if textSig != "" {
-			partMap["thoughtSignature"] = textSig
-		}
-		if raw, err := json.Marshal(partMap); err == nil {
-			nativeParts = append(nativeParts, raw)
-		}
-		canonical = append(canonical, schema.ContentBlock{
-			Type:            schema.BlockText,
-			Text:            text,
-			Citations:       citations,
-			ThoughtSignBlob: textSig,
-		})
-		textBuf.Reset()
-		textSig = ""
-		citations = nil
-	}
-	flushThought := func() {
-		if thoughtBuf.Len() == 0 && thoughtSig == "" {
-			return
-		}
-		thought := thoughtBuf.String()
-		partMap := map[string]any{"thought": true, "text": thought}
-		if thoughtSig != "" {
-			partMap["thoughtSignature"] = thoughtSig
-		}
-		if raw, err := json.Marshal(partMap); err == nil {
-			nativeParts = append(nativeParts, raw)
-		}
-		canonical = append(canonical, schema.ContentBlock{
-			Type:            schema.BlockThinking,
-			Thinking:        thought,
-			ThoughtSignBlob: thoughtSig,
-		})
-		thoughtBuf.Reset()
-		thoughtSig = ""
-	}
+	parts := generationParts{emit: emit}
 
 	err := provider.ScanLines(r, provider.DefaultMaxLineBytes, func(rawLine string) error {
 		line := strings.TrimSpace(rawLine)
@@ -480,158 +432,9 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, em
 			if cand.Content == nil {
 				continue
 			}
+			callScope := provider.ReplayScope(namespace, responseID)
 			for _, rawPart := range cand.Content.Parts {
-				cp := append(json.RawMessage(nil), rawPart...)
-
-				var part struct {
-					Text             string `json:"text"`
-					Thought          bool   `json:"thought"`
-					ThoughtSignature string `json:"thoughtSignature"`
-					InlineData       *struct {
-						MimeType string `json:"mimeType"`
-						Data     string `json:"data"`
-					} `json:"inlineData"`
-					FunctionCall *struct {
-						ID   string          `json:"id"`
-						Name string          `json:"name"`
-						Args json.RawMessage `json:"args"`
-					} `json:"functionCall"`
-					ToolCall *struct {
-						ID       string `json:"id"`
-						ToolType string `json:"toolType"`
-					} `json:"toolCall"`
-					ToolResponse *struct {
-						ID       string `json:"id"`
-						ToolType string `json:"toolType"`
-					} `json:"toolResponse"`
-				}
-				if json.Unmarshal(cp, &part) != nil {
-					nativeParts = append(nativeParts, cp)
-					continue
-				}
-
-				if part.InlineData != nil && part.InlineData.Data != "" {
-					flushThought()
-					flushText()
-					nativeParts = append(nativeParts, cp)
-					mt := part.InlineData.MimeType
-					if mt == "" {
-						mt = schema.DetectBase64ImageMediaType(part.InlineData.Data)
-					}
-					canonical = append(canonical, schema.ContentBlock{
-						Type: schema.BlockImage,
-						Image: &schema.ImageSource{
-							MediaType: mt,
-							Base64:    part.InlineData.Data,
-						},
-						ThoughtSignBlob: part.ThoughtSignature,
-						ProviderOpaque:  cp,
-					})
-					continue
-				}
-
-				if part.Thought && (part.Text != "" || thoughtBuf.Len() > 0) {
-					flushText()
-					if part.ThoughtSignature != "" {
-						thoughtSig = part.ThoughtSignature
-					}
-					if part.Text != "" {
-						thoughtBuf.WriteString(part.Text)
-						if emit != nil {
-							emit(provider.StreamChunk{Kind: provider.DeltaThinking, Text: part.Text})
-						}
-					}
-					continue
-				}
-				if part.ToolCall != nil {
-					flushThought()
-					flushText()
-					nativeParts = append(nativeParts, cp)
-					if emit != nil {
-						emit(provider.StreamChunk{Kind: provider.DeltaHostedToolStart, CallID: part.ToolCall.ID, ToolName: part.ToolCall.ToolType})
-					}
-					canonical = append(canonical, schema.ContentBlock{
-						Type:            schema.BlockHostedToolCall,
-						CallID:          part.ToolCall.ID,
-						Name:            part.ToolCall.ToolType,
-						ThoughtSignBlob: part.ThoughtSignature,
-						ProviderOpaque:  cp,
-					})
-					continue
-				}
-				if part.ToolResponse != nil {
-					flushThought()
-					flushText()
-					nativeParts = append(nativeParts, cp)
-					if emit != nil {
-						emit(provider.StreamChunk{Kind: provider.DeltaHostedToolComplete, CallID: part.ToolResponse.ID, ToolName: part.ToolResponse.ToolType})
-					}
-					canonical = append(canonical, schema.ContentBlock{
-						Type:           schema.BlockHostedToolResult,
-						CallID:         part.ToolResponse.ID,
-						Name:           part.ToolResponse.ToolType,
-						ProviderOpaque: cp,
-					})
-					continue
-				}
-				if part.Text == "" && part.FunctionCall == nil && part.ThoughtSignature != "" {
-					switch {
-					case thoughtBuf.Len() > 0:
-						thoughtSig = part.ThoughtSignature
-					case textBuf.Len() > 0:
-						textSig = part.ThoughtSignature
-					case len(nativeParts) > 0:
-						last := len(nativeParts) - 1
-						nativeParts[last] = withPartField(nativeParts[last], "", "thoughtSignature", part.ThoughtSignature)
-					default:
-						nativeParts = append(nativeParts, cp)
-					}
-					continue
-				}
-				if part.Text != "" {
-					flushThought()
-					if part.ThoughtSignature != "" {
-						textSig = part.ThoughtSignature
-					}
-					if part.Text != "" {
-						textBuf.WriteString(part.Text)
-						if emit != nil {
-							emit(provider.StreamChunk{Kind: provider.DeltaText, Text: part.Text})
-						}
-					}
-				}
-				if part.FunctionCall != nil {
-					flushThought()
-					flushText()
-					callID := part.FunctionCall.ID
-					if callID == "" {
-						callID = provider.MissingCallID("gcall_", provider.ReplayScope(namespace, responseID), len(nativeParts), cp)
-						cp = withPartField(cp, "functionCall", "id", callID)
-					}
-					nativeParts = append(nativeParts, cp)
-					args := json.RawMessage(provider.SanitizeToolArgsJSON(part.FunctionCall.Args))
-					if emit != nil {
-						emit(provider.StreamChunk{
-							Kind:      provider.DeltaToolCallStart,
-							CallID:    callID,
-							ToolName:  part.FunctionCall.Name,
-							Arguments: string(args),
-						})
-					}
-					canonical = append(canonical, schema.ContentBlock{
-						Type:            schema.BlockToolCall,
-						CallID:          callID,
-						Name:            part.FunctionCall.Name,
-						Arguments:       args,
-						ThoughtSignBlob: part.ThoughtSignature,
-					})
-					continue
-				}
-				if part.Text == "" {
-					flushThought()
-					flushText()
-					nativeParts = append(nativeParts, cp)
-				}
+				parts.add(rawPart, callScope)
 			}
 		}
 		return nil
@@ -642,21 +445,18 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, em
 	if stopReason == "" && continuationToken == "" {
 		return provider.Response{ID: responseID, Model: model, Usage: usage}, errors.New(providerID + " stream ended without a finish reason")
 	}
-	flushThought()
-	flushText()
-
-	var rawItems []json.RawMessage
-	if len(nativeParts) > 0 {
-		modelContentObj, _ := json.Marshal(map[string]any{
-			"role":  "model",
-			"parts": nativeParts,
-		})
-		rawItems = []json.RawMessage{modelContentObj}
+	parts.flush()
+	for i := len(parts.blocks) - 1; i >= 0; i-- {
+		if parts.blocks[i].Type == schema.BlockText {
+			parts.blocks[i].Citations = citations
+			break
+		}
 	}
+
 	return provider.Response{
 		ID:                responseID,
 		Model:             model,
-		Blocks:            canonical,
+		Blocks:            parts.blocks,
 		Usage:             usage,
 		StopReason:        stopReason,
 		ContinuationToken: continuationToken,
@@ -665,27 +465,7 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, em
 			WireFormat: WireFormat,
 			Model:      model,
 			ResponseID: responseID,
-			RawItems:   rawItems,
+			RawItems:   parts.nativeContents(),
 		},
 	}, nil
-}
-
-func withPartField(raw json.RawMessage, nested, field, value string) json.RawMessage {
-	var part map[string]json.RawMessage
-	if json.Unmarshal(raw, &part) != nil || part == nil {
-		return raw
-	}
-	target := part
-	if nested != "" {
-		target = nil
-		if json.Unmarshal(part[nested], &target) != nil || target == nil {
-			return raw
-		}
-	}
-	target[field], _ = json.Marshal(value)
-	if nested != "" {
-		part[nested], _ = json.Marshal(target)
-	}
-	out, _ := json.Marshal(part)
-	return out
 }

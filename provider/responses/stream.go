@@ -194,6 +194,9 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 	}
 	for i, item := range rawItems {
+		if isCompactionItemType(RawItemType(item)) && !HasOpaqueCompaction(item) {
+			return result, errors.New("responses stream returned an empty encrypted compaction item")
+		}
 		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
 		decoded, _ := decodeOutputItemWithActivity(rawItems[i], isHosted)
 		result.Blocks = append(result.Blocks, decoded...)
@@ -462,7 +465,7 @@ func decodeOutputItemWithActivity(raw json.RawMessage, isHosted func(callID, nam
 			Text:           detail,
 			ProviderOpaque: append(json.RawMessage(nil), raw...),
 		}}, &hostedActivity{callID: cid, name: name, detail: detail}
-	case "compaction":
+	case "compaction", "compaction_summary", "context_compaction":
 		return []schema.ContentBlock{{
 			Type:           schema.BlockCompaction,
 			ProviderOpaque: append(json.RawMessage(nil), raw...),

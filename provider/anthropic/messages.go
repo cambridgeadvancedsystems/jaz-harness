@@ -10,6 +10,7 @@ import (
 )
 
 type anthropicMessage struct {
+	seq     int64
 	Role    string           `json:"role"`
 	Content []map[string]any `json:"content"`
 }
@@ -29,7 +30,7 @@ func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropi
 				out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
 				return
 			}
-			out = append(out, anthropicMessage{Role: role, Content: blocks})
+			out = append(out, anthropicMessage{seq: m.Seq, Role: role, Content: blocks})
 		}
 		if m.Native != nil && m.Native.WireFormat == wireFormat && len(m.Native.RawItems) > 0 {
 			var nativeBlocks []map[string]any
@@ -181,25 +182,31 @@ func buildAnthropicImageBlock(img schema.ImageSource) map[string]any {
 // Mark the current tail and the preceding durable user/tool boundary. The
 // explicit prior mark remains discoverable even when the new tail adds more
 // than the provider's 20-block lookback.
-func applyConversationCacheBreakpoints(messages []anthropicMessage, budget int) {
+func applyConversationCacheBreakpoints(messages []anthropicMessage, budget int, priorThrough int64) {
+	if budget <= 0 {
+		return
+	}
 	var tail, prior map[string]any
 	for i := len(messages) - 1; i >= 0; i-- {
-		blocks := messages[i].Content
-		for j := len(blocks) - 1; j >= 0; j-- {
-			block := blocks[j]
-			if !cacheEligible(block) {
-				continue
-			}
-			if tail == nil {
-				tail = block
-			} else if messages[i].Role == "user" {
-				prior = block
-			} else {
+		message := messages[i]
+		block := lastCacheableBlock(message.Content)
+		if block == nil {
+			continue
+		}
+		if tail == nil {
+			tail = block
+			if budget == 1 || (priorThrough > 0 && message.seq <= priorThrough) {
 				break
 			}
-			break
+			continue
 		}
-		if prior != nil {
+		if priorThrough > 0 {
+			if message.seq > 0 && message.seq <= priorThrough {
+				prior = block
+				break
+			}
+		} else if message.Role == "user" {
+			prior = block
 			break
 		}
 	}
@@ -209,6 +216,15 @@ func applyConversationCacheBreakpoints(messages []anthropicMessage, budget int) 
 	if budget > 1 && prior != nil {
 		prior["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
+}
+
+func lastCacheableBlock(blocks []map[string]any) map[string]any {
+	for i := len(blocks) - 1; i >= 0; i-- {
+		if cacheEligible(blocks[i]) {
+			return blocks[i]
+		}
+	}
+	return nil
 }
 
 func cacheEligible(block map[string]any) bool {

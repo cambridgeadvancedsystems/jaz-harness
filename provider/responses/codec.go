@@ -66,6 +66,25 @@ func RawItemType(raw json.RawMessage) string {
 	return meta.Type
 }
 
+func isCompactionItemType(kind string) bool {
+	switch kind {
+	case "compaction", "compaction_summary", "context_compaction":
+		return true
+	default:
+		return false
+	}
+}
+
+// HasOpaqueCompaction distinguishes a usable context window from a response
+// that contains ordinary retained items but no encrypted checkpoint.
+func HasOpaqueCompaction(raw json.RawMessage) bool {
+	var item struct {
+		Type             string `json:"type"`
+		EncryptedContent string `json:"encrypted_content"`
+	}
+	return json.Unmarshal(raw, &item) == nil && isCompactionItemType(item.Type) && item.EncryptedContent != ""
+}
+
 func BuildInputItems(msgs []schema.Message, wireFormat string) []any {
 	return BuildInputItemsWithDialect(msgs, Dialect{
 		WireFormat:          wireFormat,

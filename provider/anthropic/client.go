@@ -168,7 +168,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 	}
 	if enableCache {
 		remaining := maxCacheBreakpoints - usedBreakpoints
-		applyConversationCacheBreakpoints(messages, remaining)
+		applyConversationCacheBreakpoints(messages, remaining, req.PriorCacheThroughSeq)
 	}
 
 	maxTokens := req.MaxOutputTokens

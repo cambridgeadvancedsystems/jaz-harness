@@ -155,15 +155,16 @@ type NativeEnvelope struct {
 }
 
 type Message struct {
-	HistoryScope string          `json:"history_scope,omitempty"`
-	ID           string          `json:"id"`
-	Seq          int64           `json:"seq"`
-	TurnEpoch    int64           `json:"turn_epoch,omitempty"`
-	Role         Role            `json:"role"`
-	Blocks       []ContentBlock  `json:"blocks"`
-	Native       *NativeEnvelope `json:"native,omitempty"`
-	Usage        *Usage          `json:"usage,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
+	SampledThroughSeq int64           `json:"sampled_through_seq,omitempty"`
+	HistoryScope      string          `json:"history_scope,omitempty"`
+	ID                string          `json:"id"`
+	Seq               int64           `json:"seq"`
+	TurnEpoch         int64           `json:"turn_epoch,omitempty"`
+	Role              Role            `json:"role"`
+	Blocks            []ContentBlock  `json:"blocks"`
+	Native            *NativeEnvelope `json:"native,omitempty"`
+	Usage             *Usage          `json:"usage,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
 }
 
 func (m Message) TextContent() string {

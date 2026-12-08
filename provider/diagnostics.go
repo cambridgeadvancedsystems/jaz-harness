@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -109,23 +110,43 @@ func TraceRequest(ctx context.Context, req Request, providerID, scope string, bo
 }
 
 func wireDigests(key []byte, prefix *PromptPrefix, body []byte, wire WirePrefix) PrefixDigests {
-	var members map[string]json.RawMessage
-	_ = json.Unmarshal(body, &members)
-	var history []json.RawMessage
-	_ = json.Unmarshal(members[wire.History], &history)
 	var policyRevision, manifestRevision string
 	if prefix != nil {
 		policyRevision = prefix.Policy.Revision
 		manifestRevision = prefix.Manifest.revision
 	}
-	policy := members[wire.Policy]
-	if wire.PolicyAtHead && len(history) > 0 {
-		policy = history[0]
-		history = history[1:]
-	}
-	digests := PrefixDigests{
-		Version: 1,
-		Policy:  digestSegment(key, "policy/v1/"+policyRevision, policy),
+	// The native serializer already validated the JSON. Walk the request
+	// once, hashing each history item without copying the entire history.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	_, _ = decoder.Token()
+	var policy json.RawMessage
+	digests := PrefixDigests{Version: 1, History: make([]SegmentDigest, 0)}
+	members := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		name, _ := token.(string)
+		if name == wire.History {
+			head, history := measureWireHistory(decoder, key, wire.PolicyAtHead)
+			if wire.PolicyAtHead {
+				policy = head
+			}
+			digests.History = history
+			continue
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			break
+		}
+		switch name {
+		case wire.Policy:
+			policy = raw
+		case "continuationToken", "continuation_token", "prompt_cache_key":
+		default:
+			members[name] = raw
+		}
 	}
 	tools := make([]json.RawMessage, 0, len(wire.Tools))
 	for _, name := range wire.Tools {
@@ -133,19 +154,34 @@ func wireDigests(key []byte, prefix *PromptPrefix, body []byte, wire WirePrefix)
 		delete(members, name)
 	}
 	manifest, _ := json.Marshal(tools)
-	digests.Manifest = digestSegment(key, "manifest/v1/"+manifestRevision, manifest)
-	delete(members, wire.Policy)
-	delete(members, wire.History)
-	delete(members, "continuationToken")
-	delete(members, "continuation_token")
-	delete(members, "prompt_cache_key")
 	settings, _ := json.Marshal(members)
+	digests.Policy = digestSegment(key, "policy/v1/"+policyRevision, policy)
+	digests.Manifest = digestSegment(key, "manifest/v1/"+manifestRevision, manifest)
 	digests.Settings = digestSegment(key, "settings/v1", settings)
-	digests.History = make([]SegmentDigest, 0, len(history))
-	for _, item := range history {
-		digests.History = append(digests.History, digestSegment(key, "history/v1", item))
-	}
 	return digests
+}
+
+func measureWireHistory(decoder *json.Decoder, key []byte, policyAtHead bool) (json.RawMessage, []SegmentDigest) {
+	history := make([]SegmentDigest, 0)
+	var policy json.RawMessage
+	open, _ := decoder.Token()
+	if open != json.Delim('[') {
+		return nil, history
+	}
+	for decoder.More() {
+		var item json.RawMessage
+		if err := decoder.Decode(&item); err != nil {
+			break
+		}
+		if policyAtHead {
+			policy = item
+			policyAtHead = false
+			continue
+		}
+		history = append(history, digestSegment(key, "history/v1", item))
+	}
+	_, _ = decoder.Token()
+	return policy, history
 }
 
 func digestSegment(key []byte, domain string, data []byte) SegmentDigest {

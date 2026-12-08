@@ -66,12 +66,12 @@ func TestCacheBreakpointsRespectDurableAnchorsAndEligibility(t *testing.T) {
 		{Role: "assistant", Content: []map[string]any{{"type": "thinking", "signature": "s"}, {"type": "redacted_thinking"}}},
 		{Role: "user", Content: []map[string]any{{"type": "tool_result", "tool_use_id": "t"}, {"type": "text", "text": ""}}},
 	}
-	applyConversationCacheBreakpoints(messages, 2)
+	applyConversationCacheBreakpoints(messages, 2, 0)
 	if messages[0].Content[0]["cache_control"] == nil || messages[2].Content[0]["cache_control"] == nil ||
 		messages[1].Content[0]["cache_control"] != nil || messages[2].Content[1]["cache_control"] != nil {
 		t.Fatalf("ineligible breakpoint selected: %+v", messages)
 	}
-	applyConversationCacheBreakpoints(nil, 2)
+	applyConversationCacheBreakpoints(nil, 2, 0)
 }
 
 func TestClaudeUsageSnapshotsAndCompactionIterations(t *testing.T) {

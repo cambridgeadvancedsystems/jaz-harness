@@ -320,28 +320,15 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}, runErr
 	}
 
-	latestCP, err := e.latestCompaction(runCtx, th.ID)
+	journal, err := e.openJournal(runCtx, th, p.WireFormat(), req.AuthorizationScope)
 	if err != nil {
 		return finishErr(err)
 	}
-	scope := historyScope(th.ID, req.AuthorizationScope)
-	history, excludedSeq, err := e.loadTurnHistory(runCtx, th.ID, epoch, scope)
-	if err != nil {
+	if err := journal.repairInterruptedTools(runCtx); err != nil {
 		return finishErr(err)
 	}
-
-	userBlocks := e.turnInput(th, req)
-	if len(userBlocks) > 0 {
-		msg, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
-			TurnEpoch:    epoch,
-			HistoryScope: scope,
-			Role:         schema.RoleUser,
-			Blocks:       userBlocks,
-		})
-		if err != nil {
-			return finishErr(err)
-		}
-		history = append(history, msg)
+	if err := journal.appendUser(runCtx, e.turnInput(th, req)); err != nil {
+		return finishErr(err)
 	}
 
 	control := tools.RunControl{
@@ -374,15 +361,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		steps++
 		return nil
 	}
-	appendUserText := func(text string) error {
-		_, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
-			TurnEpoch:    epoch,
-			HistoryScope: scope,
-			Role:         schema.RoleUser,
-			Blocks:       []schema.ContentBlock{{Type: schema.BlockText, Text: text}},
-		})
-		return err
-	}
+
 	for {
 		wantYield := steps > 0 && req.ShouldYield != nil && req.ShouldYield()
 		if err := runCtx.Err(); err != nil {
@@ -409,29 +388,13 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}, nil
 		}
 		if steps > 0 {
-			latestCP, err = e.latestCompaction(runCtx, th.ID)
-			if err != nil {
+			if err := journal.refresh(runCtx); err != nil {
 				return finishErr(err)
 			}
-			if steers := active.drainSteers(); len(steers) > 0 {
-				if err := appendUserText(strings.Join(steers, "\n")); err != nil {
-					return finishErr(err)
-				}
-			}
-			afterSeq := excludedSeq
-			if len(history) > 0 {
-				afterSeq = history[len(history)-1].Seq
-			}
-			appended, err := e.store.ListMessages(runCtx, th.ID, afterSeq)
-			if err != nil {
+			steers := active.drainSteers()
+			if err := journal.appendUser(runCtx, buildUserBlocks(strings.Join(steers, "\n"), nil)); err != nil {
 				return finishErr(err)
 			}
-			for _, message := range appended {
-				if message.HistoryScope != scope {
-					return finishErr(fmt.Errorf("history authorization scope changed during the turn"))
-				}
-			}
-			history = append(history, appended...)
 		}
 		if err := nextStep(); err != nil {
 			return finishErr(err)
@@ -439,23 +402,22 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		heartbeat(fmt.Sprintf("step:%d", steps))
 		// Never mutate old messages in-place; prefixes remain byte-identical
 		// until a durable compaction checkpoint is committed.
-		visible := compact.ApplyCheckpoint(authorizedCheckpoint(latestCP, scope, excludedSeq), history, p.WireFormat())
+		visible := journal.visible()
 
 		if e.cfg.AutoCompact && e.compactor.ShouldCompact(modelSpec, lastInputTokens, prefix.Policy.Instructions, visible) {
-			cp, did, cerr := e.compactor.CompactRequest(runCtx, p, provider.CompactRequest{
+			cp, did, cerr := meter.compact(runCtx, p, provider.CompactRequest{
 				Model: th.Model, Policy: prefix.Policy, Messages: visible, CacheKey: th.ID,
-				AuthorizationScope: req.AuthorizationScope, Diagnostics: meter.next("remote_compaction"),
-			}, lastInputTokens, meter.compactionObserver(runCtx))
+				AuthorizationScope: req.AuthorizationScope,
+			}, lastInputTokens)
 			if err := runCtx.Err(); err != nil {
 				return finishErr(err)
 			}
 			if cerr == nil && did {
-				cp.HistoryScope = scope
-				saved, serr := e.store.SaveCompaction(runCtx, cp)
+				saved, serr := journal.commit(runCtx, cp)
 				if serr == nil {
 					compacted = true
 					lastInputTokens = 0
-					visible = compact.ApplyCheckpoint(&saved, history, p.WireFormat())
+					visible = journal.visible()
 					e.publishEvent(runCtx, th.ID, epoch, schema.EventCompacted, map[string]any{
 						"compaction_id":      saved.ID,
 						"replaces_up_to_seq": saved.ReplacesUpToSeq,
@@ -467,20 +429,12 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		if needsUserTail(p.WireFormat(), visible) {
-			tail, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
-				TurnEpoch: epoch, HistoryScope: scope, Role: schema.RoleUser, Blocks: buildUserBlocks("Please continue.", nil),
-			})
-			if err != nil {
+			if err := journal.appendUser(runCtx, buildUserBlocks("Please continue.", nil)); err != nil {
 				return finishErr(err)
 			}
-			history = append(history, tail)
-			visible = append(visible, tail)
+			visible = journal.visible()
 		}
-
-		prevSeq := excludedSeq
-		if len(history) > 0 {
-			prevSeq = history[len(history)-1].Seq
-		}
+		prevSeq := journal.lastSeq()
 
 		maxOut := req.MaxOutputTokens
 		if maxOut <= 0 {
@@ -492,6 +446,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			ReasoningEffort: th.ReasoningEffort, MaxOutputTokens: maxOut,
 			CacheKey: th.ID, CachedContentName: req.CachedContent, EnableNativeCache: e.cfg.EnableNativeCache,
 			Compaction: provCompaction, AuthorizationScope: req.AuthorizationScope, TurnState: routeState,
+			PriorCacheThroughSeq: journal.priorSampledThrough(),
 		}).ResolvePrefix()
 
 		emit := func(ch provider.StreamChunk) {
@@ -540,7 +495,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		// compact-2026-01-12 or OpenAI context_management), persist a durable
 		// checkpoint covering everything prior to this response so future turns
 		// and cross-provider switches remain consistent.
-		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, epoch, p.WireFormat(), scope, prevSeq, resp, visible)
+		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
 		if err != nil {
 			return finishErr(err)
 		}
@@ -549,15 +504,14 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			lastInputTokens = 0
 		}
 
-		if len(savedBlocks) > 0 {
+		if len(savedBlocks) > 0 || (savedNative != nil && len(savedNative.RawItems) > 0) {
 			usageCopy := resp.Usage
-			if _, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
-				TurnEpoch:    epoch,
-				HistoryScope: scope,
-				Role:         schema.RoleAssistant,
-				Blocks:       savedBlocks,
-				Native:       savedNative,
-				Usage:        &usageCopy,
+			if err := journal.append(runCtx, schema.Message{
+				SampledThroughSeq: prevSeq,
+				Role:              schema.RoleAssistant,
+				Blocks:            savedBlocks,
+				Native:            savedNative,
+				Usage:             &usageCopy,
 			}); err != nil {
 				return finishErr(err)
 			}
@@ -589,11 +543,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			meter.total.Add(toolUsage)
 			// Finish recording any side effects even if the turn was cancelled in the tool batch.
 			saveCtx, stopSaving := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
-			_, err := e.store.AppendMessage(saveCtx, th.ID, schema.Message{
-				TurnEpoch:    epoch,
-				HistoryScope: scope,
-				Role:         schema.RoleTool,
-				Blocks:       results,
+			err := journal.append(saveCtx, schema.Message{
+				Role:   schema.RoleTool,
+				Blocks: results,
 			})
 			stopSaving()
 			if runCtx.Err() != nil {
@@ -610,7 +562,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			if !serverCompacted {
 				return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
 			}
-			if err := appendUserText("Continue."); err != nil {
+			if err := journal.appendUser(runCtx, buildUserBlocks("Continue.", nil)); err != nil {
 				return finishErr(err)
 			}
 			heartbeat("compaction_resume")

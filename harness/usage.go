@@ -23,15 +23,6 @@ func (m *turnMeter) next(kind string) provider.Diagnostics {
 	return m.diagnostics
 }
 
-func (m *turnMeter) compactionObserver(ctx context.Context) func([]provider.RequestUsage, schema.Usage) {
-	sequence := m.diagnostics.Sequence - 1
-	return func(requests []provider.RequestUsage, fallback schema.Usage) {
-		sequence++
-		m.diagnostics.Sequence = max(m.diagnostics.Sequence, sequence)
-		m.record(ctx, requests, fallback)
-	}
-}
-
 func (m *turnMeter) record(ctx context.Context, requests []provider.RequestUsage, fallback schema.Usage) schema.Usage {
 	if len(requests) == 0 {
 		if fallback == (schema.Usage{}) {

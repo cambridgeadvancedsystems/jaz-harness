@@ -9,17 +9,6 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
 
-func (e *Engine) latestCompaction(ctx context.Context, threadID string) (*schema.CompactionCheckpoint, error) {
-	cp, found, err := e.store.LatestCompaction(ctx, threadID)
-	if err != nil {
-		return nil, fmt.Errorf("read latest compaction checkpoint: %w", err)
-	}
-	if !found {
-		return nil, nil
-	}
-	return &cp, nil
-}
-
 // CompactThread runs an explicit provider-aware compaction checkpoint.
 func (e *Engine) CompactThread(ctx context.Context, threadID string) (schema.CompactionCheckpoint, bool, error) {
 	cp, did, _, err := e.CompactThreadMeasured(ctx, threadID, "", provider.Diagnostics{})
@@ -46,30 +35,24 @@ func (e *Engine) CompactThreadMeasured(ctx context.Context, threadID, authorizat
 	if !ok {
 		return schema.CompactionCheckpoint{}, false, nil, fmt.Errorf("provider %q not registered", th.Provider)
 	}
-	latest, err := e.latestCompaction(ctx, threadID)
+	journal, err := e.openJournal(ctx, th, p.WireFormat(), authorizationScope)
 	if err != nil {
 		return schema.CompactionCheckpoint{}, false, nil, err
 	}
-	msgs, err := e.store.ListMessages(ctx, threadID, 0)
-	if err != nil {
-		return schema.CompactionCheckpoint{}, false, nil, err
-	}
-	scope := historyScope(threadID, authorizationScope)
-	msgs, excluded := authorizedHistory(msgs, scope)
-	active := compact.ApplyCheckpoint(authorizedCheckpoint(latest, scope, excluded), msgs, p.WireFormat())
+	active := journal.visible()
+
 	policy := e.stablePolicy()
 	tokensBefore := compact.EstimateTokens(policy.Instructions, active)
 	diagnostics.TurnEpoch = th.TurnEpoch
 	meter := turnMeter{engine: e, thread: th, spec: schema.LookupModel(th.Provider, th.Model), diagnostics: diagnostics}
-	cp, did, err := e.compactor.CompactRequest(ctx, p, provider.CompactRequest{
+	cp, did, err := meter.compact(ctx, p, provider.CompactRequest{
 		Model: th.Model, Policy: policy, Messages: active, CacheKey: threadID,
-		AuthorizationScope: authorizationScope, Diagnostics: meter.next("remote_compaction"),
-	}, tokensBefore, meter.compactionObserver(ctx))
+		AuthorizationScope: authorizationScope,
+	}, tokensBefore)
 	if err != nil || !did {
 		return cp, did, meter.requests, err
 	}
-	cp.HistoryScope = scope
-	saved, err := e.store.SaveCompaction(ctx, cp)
+	saved, err := journal.commit(ctx, cp)
 	if err != nil {
 		return schema.CompactionCheckpoint{}, false, meter.requests, err
 	}
@@ -78,4 +61,14 @@ func (e *Engine) CompactThreadMeasured(ctx context.Context, threadID, authorizat
 		"tokens_before": saved.TokensBefore, "tokens_after": saved.TokensAfter,
 	})
 	return saved, true, meter.requests, nil
+}
+
+func (m *turnMeter) compact(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore int64) (schema.CompactionCheckpoint, bool, error) {
+	req.Diagnostics = m.diagnostics
+	req.Diagnostics.Kind = "remote_compaction"
+	req.Diagnostics.Sequence++
+	return m.engine.compactor.CompactRequest(ctx, p, req, tokensBefore, func(requests []provider.RequestUsage, usage schema.Usage) {
+		m.diagnostics.Sequence++
+		m.record(ctx, requests, usage)
+	})
 }

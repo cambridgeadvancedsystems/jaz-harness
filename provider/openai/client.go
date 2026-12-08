@@ -220,7 +220,10 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out 
 	}
 	measure.Diagnostics.Kind = "remote_compaction"
 	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds, req.AuthorizationScope))
-	inputItems := stripConfigurationUpdateItems(responses.BuildInputItemsWithDialect(provider.ScopeHistory(req.Messages, scope), c.dialect()))
+	inputItems := responses.BuildInputItemsWithDialect(provider.ScopeHistory(req.Messages, scope), c.dialect())
+	if c.isCodexRoute() {
+		inputItems = stripConfigurationUpdateItems(inputItems)
+	}
 	payload := map[string]any{
 		"model": req.Model,
 		"input": inputItems,
@@ -271,19 +274,18 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out 
 	if parsed.Usage != nil {
 		out.Usage = parsed.Usage.ToSchema()
 	}
-	for _, rawItem := range parsed.Output {
-		itemType := responses.RawItemType(rawItem)
-		if itemType == "configuration_update" {
+	for _, item := range parsed.Output {
+		if c.isCodexRoute() && responses.RawItemType(item) == "configuration_update" {
 			continue
 		}
-		cp := append(json.RawMessage(nil), rawItem...)
-		out.OpaqueItems = append(out.OpaqueItems, cp)
-		if itemType == "compaction" && len(out.OpaqueItem) == 0 {
-			out.OpaqueItem = cp
+		out.OpaqueItems = append(out.OpaqueItems, item)
+		if responses.HasOpaqueCompaction(item) {
+			out.OpaqueItem = item
 		}
 	}
-	if len(out.OpaqueItem) == 0 && len(out.OpaqueItems) > 0 {
-		out.OpaqueItem = out.OpaqueItems[len(out.OpaqueItems)-1]
+	if len(out.OpaqueItem) == 0 {
+		out.OpaqueItems = nil
+		return out, errors.New("responses/compact returned no encrypted compaction item")
 	}
 	return out, nil
 }
