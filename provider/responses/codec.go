@@ -12,6 +12,7 @@ import (
 // Dialect parameterizes the shared OpenAI / xAI Responses API wire codec
 // without forcing lossy translation onto non-Responses providers.
 type Dialect struct {
+	CallNamespace            string
 	ProviderID               string
 	WireFormat               string
 	StripExternalWebAccess   bool
@@ -22,33 +23,36 @@ type Dialect struct {
 }
 
 type UsagePayload struct {
-	InputTokens        int64 `json:"input_tokens"`
-	OutputTokens       int64 `json:"output_tokens"`
-	TotalTokens        int64 `json:"total_tokens"`
+	InputTokens        *int64 `json:"input_tokens"`
+	OutputTokens       *int64 `json:"output_tokens"`
+	TotalTokens        *int64 `json:"total_tokens"`
 	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
 	OutputTokensDetails *struct {
-		ReasoningTokens int64 `json:"reasoning_tokens"`
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
 }
 
 func (u UsagePayload) ToSchema() schema.Usage {
-	out := schema.Usage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		TotalTokens:  u.TotalTokens,
-	}
-	if out.TotalTokens == 0 {
+	var out schema.Usage
+	u.ApplyTo(&out)
+	return out
+}
+
+func (u UsagePayload) ApplyTo(out *schema.Usage) {
+	out.SetReported(schema.UsageInput, &out.InputTokens, u.InputTokens)
+	out.SetReported(schema.UsageOutput, &out.OutputTokens, u.OutputTokens)
+	out.SetReported(schema.UsageTotal, &out.TotalTokens, u.TotalTokens)
+	if out.Reported&schema.UsageTotal == 0 {
 		out.TotalTokens = out.InputTokens + out.OutputTokens
 	}
 	if u.InputTokensDetails != nil {
-		out.CachedInputTokens = u.InputTokensDetails.CachedTokens
+		out.SetReported(schema.UsageCacheRead, &out.CachedInputTokens, u.InputTokensDetails.CachedTokens)
 	}
 	if u.OutputTokensDetails != nil {
-		out.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
+		out.SetReported(schema.UsageReasoning, &out.ReasoningTokens, u.OutputTokensDetails.ReasoningTokens)
 	}
-	return out
 }
 
 // RawItemType extracts the top-level "type" field from a raw Responses API item.
@@ -101,7 +105,7 @@ func BuildInputItemsWithDialect(msgs []schema.Message, d Dialect) []any {
 				} else if b.Text != "" {
 					out = append(out, map[string]any{
 						"type":    "message",
-						"role":    "developer",
+						"role":    "user",
 						"content": []map[string]any{{"type": "input_text", "text": b.Text}},
 					})
 				}
@@ -129,7 +133,7 @@ func BuildInputItemsWithDialect(msgs []schema.Message, d Dialect) []any {
 			case schema.BlockImage:
 				// Preserve native OpenAI image_generation_call items verbatim for
 				// multi-turn iterative image editing continuity.
-				if len(b.ProviderOpaque) > 0 && d.WireFormat == "openai_responses" && RawItemType(b.ProviderOpaque) == "image_generation_call" {
+				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == d.WireFormat && d.WireFormat == "openai_responses" && RawItemType(b.ProviderOpaque) == "image_generation_call" {
 					flushUserParts()
 					out = append(out, b.ProviderOpaque)
 					continue

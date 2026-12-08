@@ -53,33 +53,40 @@ type StreamChunk struct {
 type StreamCallback func(StreamChunk)
 
 type Request struct {
-	ThreadID          string
-	Model             string
-	SystemPrompt      string
-	Messages          []schema.Message
-	Tools             []schema.ToolDef
-	HostedTools       []schema.HostedTool
-	ToolChoice        *schema.ToolChoice
-	ReasoningEffort   string
-	MaxOutputTokens   int
-	Temperature       *float64
-	TopP              *float64
-	CacheKey          string
-	CachedContentName string // Gemini 2.5/3 explicit cachedContents resource name (omitted on Gemini 4)
-	EnableNativeCache bool
-	NativeToolSearch  bool              // Anthropic native defer_loading + tool_search_tool_bm25
-	Compaction        *CompactionConfig // Provider-native server-side compaction (Anthropic / OpenAI)
-	Metadata          map[string]string
+	Prefix             *PromptPrefix
+	AuthorizationScope string     // host-owned history and credential partition
+	TurnState          *TurnState // optional logical-turn routing state
+	Diagnostics        Diagnostics
+	ThreadID           string
+	Model              string
+	SystemPrompt       string
+	Messages           []schema.Message
+	Tools              []schema.ToolDef
+	HostedTools        []schema.HostedTool
+	ToolChoice         *schema.ToolChoice
+	ReasoningEffort    string
+	MaxOutputTokens    int
+	Temperature        *float64
+	TopP               *float64
+	CacheKey           string
+	CachedContentName  string // Gemini 2.5/3 explicit cachedContents resource name (omitted on Gemini 4)
+	EnableNativeCache  bool
+	NativeToolSearch   bool              // Anthropic native defer_loading + tool_search_tool_bm25
+	Compaction         *CompactionConfig // Provider-native server-side compaction (Anthropic / OpenAI)
+	Metadata           map[string]string
+	ContinuationScope  string // scope of the response that issued the continuation token
 }
 
 type Response struct {
-	ID                string
-	Model             string
-	Blocks            []schema.ContentBlock
-	Native            *schema.NativeEnvelope
-	Usage             schema.Usage
-	StopReason        string
-	ContinuationToken string // Gemini 4 long-decode continuation token when status requires continuation
+	Requests           []RequestUsage
+	ContextInputTokens int64 // effective prompt size, independent of billed sampling iterations
+	ID                 string
+	Model              string
+	Blocks             []schema.ContentBlock
+	Native             *schema.NativeEnvelope
+	Usage              schema.Usage
+	StopReason         string
+	ContinuationToken  string // Gemini 4 long-decode continuation token when status requires continuation
 }
 
 // IsTruncatedStopReason identifies a terminal response with incomplete output.
@@ -95,13 +102,18 @@ func IsTruncatedStopReason(reason string) bool {
 }
 
 type CompactRequest struct {
-	Model        string
-	SystemPrompt string
-	Messages     []schema.Message
-	CacheKey     string
+	Policy             StablePolicy
+	AuthorizationScope string
+	Diagnostics        Diagnostics
+	Model              string
+	SystemPrompt       string
+	Messages           []schema.Message
+	CacheKey           string
 }
 
 type CompactResponse struct {
+	ReplayScope string
+	Requests    []RequestUsage
 	SummaryText string
 	OpaqueItem  json.RawMessage
 	OpaqueItems []json.RawMessage

@@ -90,7 +90,7 @@ func TestVertexReplayAfterCancelledModelStep(t *testing.T) {
 	assertVertexPrefix(t, wire.requests[2], wire.requests[3])
 	assertVertexPrefix(t, wire.requests[3], wire.requests[4])
 	history := wire.requests[4]
-	if !bytes.Contains(history[1], []byte(signedCall)) ||
+	if !bytes.Contains(history[1], []byte(`"thoughtSignature":"signed-call"`)) ||
 		!bytes.Contains(history[2], []byte(`"result":"durable tool output"`)) ||
 		!bytes.Contains(history[3], []byte(`"text":"Steer after cancellation"`)) {
 		t.Fatalf("last fresh epoch dropped the signature, result or steer: %s", history)
@@ -158,9 +158,16 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 				t.Helper()
 				msg := schema.Message{TurnEpoch: 4, Role: role, Blocks: blocks}
 				if nativePart != "" {
-					msg.Native = &schema.NativeEnvelope{WireFormat: gemini.WireFormat, RawItems: []json.RawMessage{
-						json.RawMessage(`{"role":"model","parts":[` + nativePart + `]}`),
-					}}
+					seed := &vertexReplay{replies: []string{vertexChunk(nativePart, "STOP")}}
+					resp, err := newVertexReplayClient(seed).Stream(t.Context(), provider.Request{
+						ThreadID: th.ID, Model: th.Model, Messages: []schema.Message{{
+							Role: schema.RoleUser, Blocks: []schema.ContentBlock{modelText("seed")},
+						}},
+					}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					msg.Native = resp.Native
 				}
 				if _, err := e.Store().AppendMessage(t.Context(), th.ID, msg); err != nil {
 					t.Fatal(err)
@@ -200,7 +207,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 					t.Fatalf("compaction = %+v, %v, %v", checkpoint, didCompact, err)
 				}
 				summaryRequest := wire.requests[0]
-				if len(summaryRequest) != 4 || !bytes.Contains(summaryRequest[1], []byte(signedCall)) ||
+				if len(summaryRequest) != 4 || !bytes.Contains(summaryRequest[1], []byte(`"thoughtSignature":"signed-call"`)) ||
 					!bytes.Contains(summaryRequest[2], []byte(wantTail)) ||
 					!bytes.Contains(summaryRequest[3], []byte("Summarize the conversation")) {
 					t.Fatalf("compaction request = %s", summaryRequest)
@@ -221,7 +228,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 			if !bytes.Contains(last[len(last)-1], []byte(wantTail)) {
 				t.Fatalf("last content = %s, want %q", last[len(last)-1], wantTail)
 			}
-			if wantNative != "" && !bytes.Contains(last[1], []byte(wantNative)) {
+			if wantNative != "" && !bytes.Contains(last[1], []byte(`"thoughtSignature":"signed-`)) {
 				t.Fatalf("cold resume lost native signature: %s", last[1])
 			}
 			if phase == "after partial results" {
@@ -301,15 +308,19 @@ func vertexChunk(part, stop string) string {
 }
 
 func newVertexReplayEngine(st store.Store, wire *vertexReplay, registry *tools.Registry, cfg harness.Config) *harness.Engine {
-	p := gemini.New(gemini.Config{
+	p := newVertexReplayClient(wire)
+	providers := provider.NewRegistry()
+	providers.Register(p.ID(), p)
+	return harness.New(cfg, st, providers, registry, nil, nil)
+}
+
+func newVertexReplayClient(wire *vertexReplay) *gemini.Client {
+	return gemini.New(gemini.Config{
 		Mode:       gemini.ModeVertex,
 		RelayMode:  true,
 		BaseURL:    "https://vertex.test",
 		HTTPClient: &http.Client{Transport: wire},
 	})
-	providers := provider.NewRegistry()
-	providers.Register(p.ID(), p)
-	return harness.New(cfg, st, providers, registry, nil, nil)
 }
 
 func assertVertexPrefix(t *testing.T, before, after []json.RawMessage) {

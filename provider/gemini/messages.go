@@ -60,6 +60,9 @@ func buildGeminiContents(msgs []schema.Message, wireFormat string) []any {
 		var contents []geminiContent
 		if m.Native != nil && m.Native.WireFormat == wireFormat {
 			contents = nativeGeminiContents(m.Native.RawItems, calls)
+			if m.Native.Continued {
+				contents = joinGeminiModelFragments(contents)
+			}
 		}
 		if len(contents) == 0 {
 			contents = canonicalGeminiContents(m, wireFormat, calls)
@@ -284,4 +287,24 @@ func buildGeminiToolConfig(tc *schema.ToolChoice, combineServerAndFunctions bool
 		return nil
 	}
 	return out
+}
+
+// Gemini 3+ validates the first call in an active parallel batch. Google
+// defines this migration signature for imported calls with no usable signature.
+func addCanonicalCallSignatures(model string, messages []schema.Message) {
+	model = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "google/"))
+	if !strings.HasPrefix(model, "gemini-3") && !strings.HasPrefix(model, "gemini-4") {
+		return
+	}
+	for _, message := range messages {
+		if message.Role != schema.RoleAssistant || message.Native != nil {
+			continue
+		}
+		for i := range message.Blocks {
+			if message.Blocks[i].Type == schema.BlockToolCall {
+				message.Blocks[i].ThoughtSignBlob = "skip_thought_signature_validator"
+				break
+			}
+		}
+	}
 }

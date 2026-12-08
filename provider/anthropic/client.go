@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -102,6 +103,7 @@ func New(cfg Config) *Client {
 		}
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.ExtraHeaders = maps.Clone(cfg.ExtraHeaders)
 	if cfg.APIVersion == "" {
 		switch cfg.Mode {
 		case ModeVertex:
@@ -131,6 +133,7 @@ func (c *Client) ID() string         { return c.cfg.ProviderID }
 func (c *Client) WireFormat() string { return WireFormat }
 
 func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, nil, errors.New("anthropic: model is required")
 	}
@@ -292,15 +295,39 @@ func (c *Client) endpointForModel(model string) (string, error) {
 	}
 }
 
-func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
-	body, betas, err := c.buildRequestBody(req)
-	if err != nil {
-		return provider.Response{}, err
-	}
+func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
 	endpoint, err := c.endpointForModel(req.Model)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
+	credential := c.cfg.APIKey
+	if c.cfg.Mode == ModeVertex && !(c.cfg.RelayMode && credential != "") {
+		if c.cfg.VertexToken == nil {
+			return out, errors.New("vertex_anthropic: VertexToken source not configured")
+		}
+		credential, err = c.cfg.VertexToken(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	ownerCredential := credential
+	if req.AuthorizationScope != "" && c.cfg.RelayMode {
+		ownerCredential = ""
+	}
+	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+	owner := provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
+	route := provider.ReplayScope(endpoint, string(c.cfg.Mode), c.cfg.APIVersion)
+	scope := req.ReplayScope(c.ID(), WireFormat, route, owner)
+	wireReq := req
+	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
+	body, betas, err := c.buildRequestBody(wireReq)
+	if err != nil {
+		return out, err
+	}
+	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, provider.WirePrefix{
+		Policy: "system", Tools: []string{"tools", "tool_choice"}, History: "messages",
+	})
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 
 	resp, err := provider.DoWithRetry(ctx, 3, func(_ int) (*http.Response, error) {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -326,18 +353,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 				httpReq.Header.Set("anthropic-beta", strings.Join(betas, ","))
 			}
 		case ModeVertex:
-			if c.cfg.RelayMode && c.cfg.APIKey != "" {
-				httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-			} else {
-				if c.cfg.VertexToken == nil {
-					return nil, errors.New("vertex_anthropic: VertexToken source not configured")
-				}
-				tok, terr := c.cfg.VertexToken(ctx)
-				if terr != nil {
-					return nil, terr
-				}
-				httpReq.Header.Set("Authorization", "Bearer "+tok)
-			}
+			httpReq.Header.Set("Authorization", "Bearer "+credential)
 			httpReq.Header.Set("Accept", "text/event-stream")
 			if len(betas) > 0 {
 				httpReq.Header.Set("anthropic-beta", strings.Join(betas, ","))
@@ -346,7 +362,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			httpReq.Header.Set("Accept", "application/vnd.amazon.eventstream")
 			auth.SignAWSV4(httpReq, body, c.cfg.AWS, "bedrock", c.nowFn())
 		}
-		return c.httpClient.Do(httpReq)
+		return provider.DoHTTP(c.httpClient, httpReq)
 	})
 	if err != nil {
 		return provider.Response{}, err
@@ -364,6 +380,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	}
 
 	acc := newAnthropicStreamAcc(c.ID(), req.Model, emit)
+	acc.callNamespace = provider.CallNamespace(scope, body)
 	if c.cfg.Mode == ModeBedrock {
 		err = readBedrockEventStream(resp.Body, func(payload []byte) error {
 			return acc.handleJSONEvent(payload)
@@ -371,8 +388,13 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	} else {
 		err = readAnthropicSSE(resp.Body, acc.handleJSONEvent)
 	}
-	if err != nil {
-		return provider.Response{}, err
+	if err == nil && acc.stopReason == "" && !acc.done {
+		err = errors.New("anthropic stream ended without a stop reason")
 	}
-	return acc.finish(), nil
+	if err != nil {
+		return provider.Response{ID: acc.respID, Model: acc.model, Usage: acc.usage.result()}, err
+	}
+	out = acc.finish()
+	out.Native.ReplayScope = scope
+	return out, nil
 }

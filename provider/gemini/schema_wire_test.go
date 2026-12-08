@@ -97,7 +97,11 @@ func TestGeminiToolSchemaWirePayload(t *testing.T) {
 				}
 				requests <- body
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, "data: {}\n\n")
+				if tt.surface == SurfaceInteractions {
+					_, _ = io.WriteString(w, "data: {\"event_type\":\"interaction.completed\"}\n\n")
+				} else {
+					_, _ = io.WriteString(w, "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n")
+				}
 			}))
 			defer server.Close()
 

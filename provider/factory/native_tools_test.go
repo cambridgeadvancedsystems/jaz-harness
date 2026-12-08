@@ -289,7 +289,7 @@ func TestOpenAIAndCodexImageGenerationCallContinuityAndImagesAPI(t *testing.T) {
 		}
 	}
 
-	// Turn 3 (canonical replay without NativeEnvelope): still replays image_generation_call via ProviderOpaque!
+	// A canonical image remains usable without an authenticated native envelope.
 	_, err = p.Stream(context.Background(), provider.Request{
 		Model: "gpt-5.4",
 		Messages: []schema.Message{
@@ -299,8 +299,8 @@ func TestOpenAIAndCodexImageGenerationCallContinuityAndImagesAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(req3Body, `"type":"image_generation_call"`) || !strings.Contains(req3Body, `"id":"ig_123"`) {
-		t.Fatalf("canonical replay must preserve image_generation_call continuity: %s", req3Body)
+	if strings.Contains(req3Body, `"type":"image_generation_call"`) || !strings.Contains(req3Body, `"type":"input_image"`) {
+		t.Fatalf("canonical replay must retain the image and strip the unbound provider item: %s", req3Body)
 	}
 
 	// Direct OpenAI GenerateImage with reference images uses multipart/form-data on /v1/images/edits.

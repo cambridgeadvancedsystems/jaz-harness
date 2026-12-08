@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
@@ -23,11 +24,12 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		usage          schema.Usage
 		stopReason     = "completed"
 		rawItems       []json.RawMessage
-		finalBlocks    []schema.ContentBlock
+		indexedItems   []streamOutputItem
 		respCitations  []schema.Citation
 		sawDone        bool
 		eventName      string
 		startedHosted  = map[string]bool{}
+		streamCallIDs  = map[string]string{}
 		emitHostedOnce = func(callID, name, detail string) {
 			if emit == nil {
 				return
@@ -69,12 +71,13 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 
 		var ev struct {
-			Type     string          `json:"type"`
-			Delta    string          `json:"delta"`
-			CallID   string          `json:"call_id"`
-			ItemID   string          `json:"item_id"`
-			Item     json.RawMessage `json:"item"`
-			Response *struct {
+			Type        string          `json:"type"`
+			OutputIndex *int            `json:"output_index"`
+			Delta       string          `json:"delta"`
+			CallID      string          `json:"call_id"`
+			ItemID      string          `json:"item_id"`
+			Item        json.RawMessage `json:"item"`
+			Response    *struct {
 				ID        string            `json:"id"`
 				Model     string            `json:"model"`
 				Status    string            `json:"status"`
@@ -94,14 +97,19 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			evType = eventName
 		}
 
-		switch evType {
-		case "response.created":
-			if ev.Response != nil {
+		if ev.Response != nil {
+			if ev.Response.ID != "" {
 				respID = ev.Response.ID
-				if ev.Response.Model != "" {
-					model = ev.Response.Model
-				}
 			}
+			if ev.Response.Model != "" {
+				model = ev.Response.Model
+			}
+			if ev.Response.Usage != nil {
+				ev.Response.Usage.ApplyTo(&usage)
+			}
+		}
+
+		switch evType {
 		case "response.output_text.delta":
 			if emit != nil && ev.Delta != "" {
 				emit(provider.StreamChunk{Kind: provider.DeltaText, Text: ev.Delta})
@@ -121,6 +129,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 					Name   string `json:"name"`
 				}
 				if json.Unmarshal(ev.Item, &meta) == nil {
+					if meta.Type == "function_call" && meta.CallID == "" && meta.ID != "" {
+						meta.CallID = provider.MissingCallID("call_", provider.ReplayScope(d.CallNamespace, respID), 0, []byte(meta.ID))
+						streamCallIDs[meta.ID] = meta.CallID
+					}
 					if meta.Type == "function_call" && !isHosted(meta.CallID, meta.Name) {
 						emit(provider.StreamChunk{Kind: provider.DeltaToolCallStart, CallID: meta.CallID, ToolName: meta.Name})
 					} else if isHostedOutputItemType(meta.Type) || isHosted(meta.CallID, meta.Name) {
@@ -130,20 +142,16 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			}
 		case "response.function_call_arguments.delta":
 			if emit != nil && ev.Delta != "" {
-				emit(provider.StreamChunk{Kind: provider.DeltaToolCallArgs, CallID: ev.CallID, Arguments: ev.Delta})
+				emit(provider.StreamChunk{Kind: provider.DeltaToolCallArgs, CallID: firstNonEmpty(ev.CallID, streamCallIDs[ev.ItemID]), Arguments: ev.Delta})
 			}
 		case "response.output_item.done":
 			if len(ev.Item) > 0 {
-				cp := append(json.RawMessage(nil), ev.Item...)
-				rawItems = append(rawItems, cp)
-				decoded, hostedDone := decodeOutputItemWithActivity(cp, isHosted)
-				finalBlocks = append(finalBlocks, decoded...)
+				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, ev.Item)
+				_, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
 				if emit != nil && hostedDone != nil {
 					emit(provider.StreamChunk{
-						Kind:     provider.DeltaHostedToolComplete,
-						CallID:   hostedDone.callID,
-						ToolName: hostedDone.name,
-						Detail:   hostedDone.detail,
+						Kind:   provider.DeltaHostedToolComplete,
+						CallID: hostedDone.callID, ToolName: hostedDone.name, Detail: hostedDone.detail,
 					})
 				}
 			}
@@ -153,31 +161,13 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				stopReason = "incomplete"
 			}
 			if ev.Response != nil {
-				if ev.Response.ID != "" {
-					respID = ev.Response.ID
-				}
-				if ev.Response.Model != "" {
-					model = ev.Response.Model
-				}
 				if evType == "response.completed" && ev.Response.Status != "" {
 					stopReason = ev.Response.Status
 				}
-				if ev.Response.Usage != nil {
-					usage = ev.Response.Usage.ToSchema()
-				}
-				if len(ev.Response.Citations) > 0 {
-					respCitations = parseTopLevelCitations(ev.Response.Citations)
-				}
-				if len(rawItems) == 0 && len(ev.Response.Output) > 0 {
-					for _, item := range ev.Response.Output {
-						cp := append(json.RawMessage(nil), item...)
-						rawItems = append(rawItems, cp)
-						decoded, _ := decodeOutputItemWithActivity(cp, isHosted)
-						finalBlocks = append(finalBlocks, decoded...)
-					}
-				}
+				rawItems = ev.Response.Output
+				respCitations = parseTopLevelCitations(ev.Response.Citations)
 			}
-		case "response.failed":
+		case "response.failed", "error":
 			msg := d.ProviderID + " response failed"
 			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
 				msg = ev.Response.Error.Message
@@ -186,31 +176,77 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 		return nil
 	})
+	result := provider.Response{ID: respID, Model: model, Usage: usage, StopReason: stopReason}
 	if err != nil {
-		return provider.Response{}, err
+		return result, err
 	}
 	if !sawDone {
-		return provider.Response{}, errors.New(d.ProviderID + " stream ended before response.completed")
+		return result, errors.New(d.ProviderID + " stream ended before response.completed")
 	}
 
-	if len(respCitations) > 0 {
-		mergeCitationsIntoLastTextBlock(finalBlocks, respCitations)
+	if rawItems == nil {
+		sort.SliceStable(indexedItems, func(i, j int) bool {
+			a, b := indexedItems[i].index, indexedItems[j].index
+			return a != nil && (b == nil || *a < *b)
+		})
+		for _, item := range indexedItems {
+			rawItems = append(rawItems, item.raw)
+		}
 	}
+	for i, item := range rawItems {
+		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
+		decoded, _ := decodeOutputItemWithActivity(rawItems[i], isHosted)
+		result.Blocks = append(result.Blocks, decoded...)
+	}
+	mergeCitationsIntoLastTextBlock(result.Blocks, respCitations)
+	result.Native = &schema.NativeEnvelope{
+		Provider: d.ProviderID, WireFormat: d.WireFormat, Model: model, ResponseID: respID, RawItems: rawItems,
+	}
+	return result, nil
+}
 
-	return provider.Response{
-		ID:         respID,
-		Model:      model,
-		Blocks:     finalBlocks,
-		Usage:      usage,
-		StopReason: stopReason,
-		Native: &schema.NativeEnvelope{
-			Provider:   d.ProviderID,
-			WireFormat: d.WireFormat,
-			Model:      model,
-			ResponseID: respID,
-			RawItems:   rawItems,
-		},
-	}, nil
+type streamOutputItem struct {
+	index *int
+	id    string
+	raw   json.RawMessage
+}
+
+func addStreamOutput(items []streamOutputItem, index *int, raw json.RawMessage) []streamOutputItem {
+	var meta struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	for i, item := range items {
+		sameIndex := index != nil && item.index != nil && *index == *item.index
+		if sameIndex || (meta.ID != "" && meta.ID == item.id) {
+			if index == nil {
+				index = item.index
+			}
+			items[i] = streamOutputItem{index: index, id: meta.ID, raw: raw}
+			return items
+		}
+	}
+	return append(items, streamOutputItem{index: index, id: meta.ID, raw: raw})
+}
+
+func ensureResponsesCallID(raw json.RawMessage, responseID string, ordinal int) json.RawMessage {
+	var meta struct {
+		Type   string `json:"type"`
+		CallID string `json:"call_id"`
+		ID     string `json:"id"`
+	}
+	if json.Unmarshal(raw, &meta) != nil || meta.Type != "function_call" || meta.CallID != "" {
+		return raw
+	}
+	var item map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &item)
+	id := provider.MissingCallID("call_", responseID, ordinal, raw)
+	if meta.ID != "" {
+		id = provider.MissingCallID("call_", responseID, 0, []byte(meta.ID))
+	}
+	item["call_id"], _ = json.Marshal(id)
+	normalized, _ := json.Marshal(item)
+	return normalized
 }
 
 func isHostedOutputItemType(t string) bool {

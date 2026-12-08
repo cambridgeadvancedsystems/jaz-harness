@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -53,11 +54,11 @@ type Skill struct {
 	MCPClient     *mcp.Client       `json:"-"`
 }
 
-// Catalog unifies local directory skills, Jaz Cloud in-memory snapshots, and
-// remote SEP-2640 MCP skills under one progressive-disclosure interface.
+// Catalog unifies local directory skills, in-memory snapshots, and remote
+// MCP skills. Registering the same normalized package URI replaces that entry.
 type Catalog struct {
 	mu     sync.RWMutex
-	skills map[string]*Skill // keyed by normalized URI or name
+	skills map[string]*Skill
 }
 
 func NewCatalog() *Catalog {
@@ -67,14 +68,15 @@ func NewCatalog() *Catalog {
 }
 
 func (c *Catalog) Register(sk *Skill) {
+	entry := *sk
+	entry.URI = strings.TrimRight(strings.TrimSpace(sk.URI), "/")
+	if entry.URI == "" {
+		entry.URI = "skill://local/" + strings.TrimSpace(sk.Name)
+	}
+	entry.Resources = maps.Clone(sk.Resources)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := strings.TrimRight(strings.TrimSpace(sk.URI), "/")
-	if key == "" {
-		key = "skill://local/" + strings.TrimSpace(sk.Name)
-		sk.URI = key
-	}
-	c.skills[key] = sk
+	c.skills[entry.URI] = &entry
 }
 
 // LoadSnapshot ingests a compiled CloudSkillsSnapshot JSON straight
@@ -209,14 +211,21 @@ func (c *Catalog) List() []Skill {
 	defer c.mu.RUnlock()
 	out := make([]Skill, 0, len(c.skills))
 	for _, sk := range c.skills {
-		out = append(out, *sk)
+		entry := *sk
+		entry.Resources = maps.Clone(sk.Resources)
+		out = append(out, entry)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].URI < out[j].URI
+	})
 	return out
 }
 
 // RenderPromptIndex produces a compact progressive-disclosure skill table for
-// the system prompt (~100 tokens instead of loading full SKILL.md bodies).
+// ordered turn context (~100 tokens instead of loading full SKILL.md bodies).
 func (c *Catalog) RenderPromptIndex() string {
 	list := c.List()
 	var lines []string
@@ -245,30 +254,7 @@ func (c *Catalog) Read(ctx context.Context, target string) (string, error) {
 		return "", fmt.Errorf("skill name or uri is required")
 	}
 
-	c.mu.RLock()
-	var (
-		matchedSkill *Skill
-		matchedURI   string
-		bestPrefix   int
-	)
-	for _, sk := range c.skills {
-		if q == sk.URI || q == sk.MainResource {
-			matchedSkill = sk
-			matchedURI = sk.MainResource
-			break
-		}
-		if q == sk.Name && matchedSkill == nil {
-			matchedSkill = sk
-			matchedURI = sk.MainResource
-		}
-		prefix := strings.TrimRight(sk.URI, "/") + "/"
-		if strings.HasPrefix(q, prefix) && len(prefix) > bestPrefix {
-			bestPrefix = len(prefix)
-			matchedSkill = sk
-			matchedURI = q
-		}
-	}
-	c.mu.RUnlock()
+	matchedSkill, matchedURI := c.resolve(q)
 
 	if matchedSkill == nil {
 		return "", fmt.Errorf("skill %q not found", target)
@@ -298,6 +284,37 @@ func (c *Catalog) Read(ctx context.Context, target string) (string, error) {
 		return content, nil
 	}
 	return "", fmt.Errorf("skill resource %q not found in %s", matchedURI, matchedSkill.Name)
+}
+
+// Exact package URI wins over an exact main-resource URI, then the longest
+// enclosing package, then a bare name. Ties use the lexically first URI.
+func (c *Catalog) resolve(query string) (*Skill, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if sk := c.skills[strings.TrimRight(query, "/")]; sk != nil {
+		return sk, sk.MainResource
+	}
+	var match *Skill
+	var rank, prefixLength int
+	var resource string
+	for _, sk := range c.skills {
+		prefix := sk.URI + "/"
+		score, length, uri := 0, 0, sk.MainResource
+		switch {
+		case query == sk.MainResource:
+			score = 3
+		case strings.HasPrefix(query, prefix):
+			score, length, uri = 2, len(prefix), query
+		case query == sk.Name:
+			score = 1
+		default:
+			continue
+		}
+		if match == nil || score > rank || (score == rank && (length > prefixLength || (length == prefixLength && sk.URI < match.URI))) {
+			match, rank, prefixLength, resource = sk, score, length, uri
+		}
+	}
+	return match, resource
 }
 
 // ParseSkillFrontmatter extracts YAML frontmatter `name` and `description`.

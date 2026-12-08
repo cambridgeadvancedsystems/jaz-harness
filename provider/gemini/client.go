@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/google/uuid"
 )
 
 const (
@@ -95,6 +95,7 @@ func New(cfg Config) *Client {
 		}
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.ExtraHeaders = maps.Clone(cfg.ExtraHeaders)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
@@ -120,6 +121,7 @@ func stripLegacyOpenAPISuffix(raw string) string {
 }
 
 func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, errors.New("gemini: model is required")
 	}
@@ -226,7 +228,7 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, endpoint string, body []b
 			if c.cfg.APIKey != "" {
 				httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 			} else if c.cfg.TokenSource != nil {
-				tok, terr := c.cfg.TokenSource(ctx)
+				tok, terr := c.token(ctx)
 				if terr != nil {
 					return nil, terr
 				}
@@ -240,54 +242,95 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, endpoint string, body []b
 			if c.cfg.TokenSource == nil {
 				return nil, errors.New("vertex gemini: TokenSource not configured")
 			}
-			tok, terr := c.cfg.TokenSource(ctx)
+			tok, terr := c.token(ctx)
 			if terr != nil {
 				return nil, terr
 			}
 			httpReq.Header.Set("Authorization", "Bearer "+tok)
 		}
-		return c.httpClient.Do(httpReq)
+		return provider.DoHTTP(c.httpClient, httpReq)
 	})
 }
 
-func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
+type pinnedTokenKey struct{}
+
+func (c *Client) token(ctx context.Context) (string, error) {
+	if token, ok := ctx.Value(pinnedTokenKey{}).(string); ok {
+		return token, nil
+	}
+	return c.cfg.TokenSource(ctx)
+}
+
+func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
+	build, parse := c.buildRequestBody, parseGeminiSSE
+	wire := provider.WirePrefix{Policy: "systemInstruction", Tools: []string{"tools", "toolConfig"}, History: "contents"}
+	var endpoint string
 	if c.cfg.Surface == SurfaceInteractions {
-		return c.streamInteractions(ctx, req, emit)
+		build, parse = c.buildInteractionsRequestBody, parseInteractionsSSE
+		wire = provider.WirePrefix{Policy: "system_instruction", Tools: []string{"tools"}, History: "input"}
+		endpoint, err = c.interactionsEndpoint()
+	} else {
+		endpoint, err = c.endpointForModel(req.Model)
 	}
-	body, err := c.buildRequestBody(req)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
-	endpoint, err := c.endpointForModel(req.Model)
+	credential := c.cfg.APIKey
+	if c.cfg.TokenSource != nil && c.cfg.Mode != ModeAIStudio && !(c.cfg.RelayMode && credential != "") {
+		credential, err = c.token(ctx)
+		if err != nil {
+			return out, err
+		}
+		ctx = context.WithValue(ctx, pinnedTokenKey{}, credential)
+	}
+	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+	if c.cfg.RelayMode && req.AuthorizationScope != "" {
+		credential = ""
+	}
+	owner := provider.ReplayScope(credential, string(headers))
+	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, owner)
+	if req.ContinuationScope != "" && req.ContinuationScope != scope {
+		return out, errors.New("gemini continuation authorization scope changed")
+	}
+	wireReq := req
+	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
+	if c.cfg.Surface == SurfaceGenerateContent {
+		addCanonicalCallSignatures(req.Model, wireReq.Messages)
+	}
+	body, err := build(wireReq)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
+	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, wire)
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 
 	resp, err := c.doHTTP(ctx, endpoint, body)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return provider.Response{}, &provider.APIError{
-			Provider:   c.ID(),
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(rawErr)),
-			RetryAfter: provider.ParseRetryAfter(resp.Header),
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, provider.DefaultMaxErrorBodyBytes))
+		return out, &provider.APIError{
+			Provider: c.ID(), StatusCode: resp.StatusCode,
+			Body: strings.TrimSpace(string(rawErr)), RetryAfter: provider.ParseRetryAfter(resp.Header),
 		}
 	}
-
-	return parseGeminiSSE(resp.Body, c.ID(), req.Model, emit)
+	out, err = parse(resp.Body, c.ID(), req.Model, provider.CallNamespace(scope, body), emit)
+	if out.Native != nil {
+		out.Native.ReplayScope = scope
+	}
+	return out, err
 }
 
-func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider.StreamCallback) (provider.Response, error) {
+func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, emit provider.StreamCallback) (provider.Response, error) {
 	var (
+		responseID        string
 		model             = fallbackModel
-		stopReason        = "STOP"
+		stopReason        string
 		continuationToken string
 		usage             schema.Usage
+		input             geminiUsageInput
 		nativeParts       []json.RawMessage
 		canonical         []schema.ContentBlock
 		textBuf           strings.Builder
@@ -351,7 +394,11 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 			return nil
 		}
 		var chunk struct {
-			ModelVersion      string `json:"modelVersion"`
+			ModelVersion string `json:"modelVersion"`
+			ResponseID   string `json:"responseId"`
+			Error        *struct {
+				Message string `json:"message"`
+			} `json:"error"`
 			ContinuationToken string `json:"continuationToken"`
 			Candidates        []struct {
 				Content *struct {
@@ -375,16 +422,19 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 				} `json:"urlContextMetadata"`
 			} `json:"candidates"`
 			UsageMetadata *struct {
-				PromptTokenCount        int64 `json:"promptTokenCount"`
-				ToolUsePromptTokenCount int64 `json:"toolUsePromptTokenCount"`
-				CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
-				CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
-				ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
-				TotalTokenCount         int64 `json:"totalTokenCount"`
+				PromptTokenCount        *int64 `json:"promptTokenCount"`
+				ToolUsePromptTokenCount *int64 `json:"toolUsePromptTokenCount"`
+				CachedContentTokenCount *int64 `json:"cachedContentTokenCount"`
+				CandidatesTokenCount    *int64 `json:"candidatesTokenCount"`
+				ThoughtsTokenCount      *int64 `json:"thoughtsTokenCount"`
+				TotalTokenCount         *int64 `json:"totalTokenCount"`
 			} `json:"usageMetadata"`
 		}
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			return nil
+		}
+		if chunk.ResponseID != "" {
+			responseID = chunk.ResponseID
 		}
 		if chunk.ModelVersion != "" {
 			model = chunk.ModelVersion
@@ -394,14 +444,10 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 		}
 		if chunk.UsageMetadata != nil {
 			u := chunk.UsageMetadata
-			usage.InputTokens = u.PromptTokenCount + u.ToolUsePromptTokenCount
-			usage.CachedInputTokens = u.CachedContentTokenCount
-			usage.OutputTokens = u.CandidatesTokenCount
-			usage.ReasoningTokens = u.ThoughtsTokenCount
-			usage.TotalTokens = u.TotalTokenCount
-			if usage.TotalTokens == 0 {
-				usage.TotalTokens = usage.InputTokens + u.CandidatesTokenCount + u.ThoughtsTokenCount
-			}
+			input.apply(&usage, u.PromptTokenCount, u.ToolUsePromptTokenCount, u.CachedContentTokenCount, u.CandidatesTokenCount, u.ThoughtsTokenCount, u.TotalTokenCount)
+		}
+		if chunk.Error != nil {
+			return errors.New(chunk.Error.Message)
 		}
 
 		for _, cand := range chunk.Candidates {
@@ -484,7 +530,7 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 					continue
 				}
 
-				if part.Thought {
+				if part.Thought && (part.Text != "" || thoughtBuf.Len() > 0) {
 					flushText()
 					if part.ThoughtSignature != "" {
 						thoughtSig = part.ThoughtSignature
@@ -528,7 +574,21 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 					})
 					continue
 				}
-				if part.Text != "" || (part.FunctionCall == nil && part.ThoughtSignature != "") {
+				if part.Text == "" && part.FunctionCall == nil && part.ThoughtSignature != "" {
+					switch {
+					case thoughtBuf.Len() > 0:
+						thoughtSig = part.ThoughtSignature
+					case textBuf.Len() > 0:
+						textSig = part.ThoughtSignature
+					case len(nativeParts) > 0:
+						last := len(nativeParts) - 1
+						nativeParts[last] = withPartField(nativeParts[last], "", "thoughtSignature", part.ThoughtSignature)
+					default:
+						nativeParts = append(nativeParts, cp)
+					}
+					continue
+				}
+				if part.Text != "" {
 					flushThought()
 					if part.ThoughtSignature != "" {
 						textSig = part.ThoughtSignature
@@ -543,11 +603,12 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 				if part.FunctionCall != nil {
 					flushThought()
 					flushText()
-					nativeParts = append(nativeParts, cp)
 					callID := part.FunctionCall.ID
 					if callID == "" {
-						callID = "gcall_" + uuid.NewString()[:8]
+						callID = provider.MissingCallID("gcall_", provider.ReplayScope(namespace, responseID), len(nativeParts), cp)
+						cp = withPartField(cp, "functionCall", "id", callID)
 					}
+					nativeParts = append(nativeParts, cp)
 					args := json.RawMessage(provider.SanitizeToolArgsJSON(part.FunctionCall.Args))
 					if emit != nil {
 						emit(provider.StreamChunk{
@@ -564,13 +625,22 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 						Arguments:       args,
 						ThoughtSignBlob: part.ThoughtSignature,
 					})
+					continue
+				}
+				if part.Text == "" {
+					flushThought()
+					flushText()
+					nativeParts = append(nativeParts, cp)
 				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return provider.Response{}, err
+		return provider.Response{ID: responseID, Model: model, Usage: usage}, err
+	}
+	if stopReason == "" && continuationToken == "" {
+		return provider.Response{ID: responseID, Model: model, Usage: usage}, errors.New(providerID + " stream ended without a finish reason")
 	}
 	flushThought()
 	flushText()
@@ -584,7 +654,7 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 		rawItems = []json.RawMessage{modelContentObj}
 	}
 	return provider.Response{
-		ID:                "gem_" + uuid.NewString()[:12],
+		ID:                responseID,
 		Model:             model,
 		Blocks:            canonical,
 		Usage:             usage,
@@ -594,7 +664,28 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel string, emit provider
 			Provider:   providerID,
 			WireFormat: WireFormat,
 			Model:      model,
+			ResponseID: responseID,
 			RawItems:   rawItems,
 		},
 	}, nil
+}
+
+func withPartField(raw json.RawMessage, nested, field, value string) json.RawMessage {
+	var part map[string]json.RawMessage
+	if json.Unmarshal(raw, &part) != nil || part == nil {
+		return raw
+	}
+	target := part
+	if nested != "" {
+		target = nil
+		if json.Unmarshal(part[nested], &target) != nil || target == nil {
+			return raw
+		}
+	}
+	target[field], _ = json.Marshal(value)
+	if nested != "" {
+		part[nested], _ = json.Marshal(target)
+	}
+	out, _ := json.Marshal(part)
+	return out
 }

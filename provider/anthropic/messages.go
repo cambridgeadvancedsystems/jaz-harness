@@ -16,23 +16,29 @@ type anthropicMessage struct {
 
 func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropicMessage {
 	var out []anthropicMessage
-	appendBlocks := func(role string, blocks []map[string]any) {
-		if len(blocks) == 0 {
-			return
-		}
-		if len(out) > 0 && out[len(out)-1].Role == role {
-			out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
-			return
-		}
-		out = append(out, anthropicMessage{Role: role, Content: blocks})
-	}
 
 	for _, m := range msgs {
+		// Keep durable message boundaries even when adjacent roles match.
+		// The API groups same-role messages after loading the wire input.
+		start := len(out)
+		appendBlocks := func(role string, blocks []map[string]any) {
+			if len(blocks) == 0 {
+				return
+			}
+			if len(out) > start && out[len(out)-1].Role == role {
+				out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
+				return
+			}
+			out = append(out, anthropicMessage{Role: role, Content: blocks})
+		}
 		if m.Native != nil && m.Native.WireFormat == wireFormat && len(m.Native.RawItems) > 0 {
 			var nativeBlocks []map[string]any
 			for _, raw := range m.Native.RawItems {
 				var obj map[string]any
-				if json.Unmarshal(raw, &obj) == nil && obj != nil {
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.UseNumber()
+				if decoder.Decode(&obj) == nil && obj != nil {
+					delete(obj, "cache_control")
 					nativeBlocks = append(nativeBlocks, obj)
 				}
 			}
@@ -172,33 +178,49 @@ func buildAnthropicImageBlock(img schema.ImageSource) map[string]any {
 	return nil
 }
 
-// applyConversationCacheBreakpoints sets ephemeral cache_control on up to
-// budget (capped at 2) stable user-turn boundaries so total cache_control
-// markers never exceed Anthropic's 4-breakpoint limit.
+// Mark the current tail and the preceding durable user/tool boundary. The
+// explicit prior mark remains discoverable even when the new tail adds more
+// than the provider's 20-block lookback.
 func applyConversationCacheBreakpoints(messages []anthropicMessage, budget int) {
-	if budget <= 0 {
-		return
-	}
-	if budget > 2 {
-		budget = 2
-	}
-	var userIndices []int
-	for i, m := range messages {
-		if m.Role == "user" && len(m.Content) > 0 {
-			userIndices = append(userIndices, i)
+	var tail, prior map[string]any
+	for i := len(messages) - 1; i >= 0; i-- {
+		blocks := messages[i].Content
+		for j := len(blocks) - 1; j >= 0; j-- {
+			block := blocks[j]
+			if !cacheEligible(block) {
+				continue
+			}
+			if tail == nil {
+				tail = block
+			} else if messages[i].Role == "user" {
+				prior = block
+			} else {
+				break
+			}
+			break
+		}
+		if prior != nil {
+			break
 		}
 	}
-	if len(userIndices) == 0 {
-		return
+	if budget > 0 && tail != nil {
+		tail["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
-	if budget >= 2 && len(userIndices) >= 2 {
-		idx := userIndices[len(userIndices)-2]
-		blocks := messages[idx].Content
-		blocks[len(blocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
+	if budget > 1 && prior != nil {
+		prior["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
-	idx := userIndices[len(userIndices)-1]
-	blocks := messages[idx].Content
-	blocks[len(blocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
+}
+
+func cacheEligible(block map[string]any) bool {
+	switch block["type"] {
+	case "text":
+		text, _ := block["text"].(string)
+		return strings.TrimSpace(text) != ""
+	case "image", "document", "tool_result", "tool_use", "compaction":
+		return true
+	default:
+		return false
+	}
 }
 
 func buildAnthropicTools(defs []schema.ToolDef, hosted []schema.HostedTool, nativeToolSearch bool) ([]map[string]any, bool, bool) {

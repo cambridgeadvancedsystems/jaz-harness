@@ -145,22 +145,25 @@ type ContentBlock struct {
 // redacted thinking, encrypted reasoning, server tool results, and prefix bytes
 // for KV cache reuse) while cross-provider turns fall back cleanly to Canonical.
 type NativeEnvelope struct {
-	Provider   string            `json:"provider"`
-	WireFormat string            `json:"wire_format"`
-	Model      string            `json:"model,omitempty"`
-	ResponseID string            `json:"response_id,omitempty"`
-	RawItems   []json.RawMessage `json:"raw_items,omitempty"`
+	Continued   bool              `json:"continued,omitempty"`
+	ReplayScope string            `json:"replay_scope,omitempty"`
+	Provider    string            `json:"provider"`
+	WireFormat  string            `json:"wire_format"`
+	Model       string            `json:"model,omitempty"`
+	ResponseID  string            `json:"response_id,omitempty"`
+	RawItems    []json.RawMessage `json:"raw_items,omitempty"`
 }
 
 type Message struct {
-	ID        string          `json:"id"`
-	Seq       int64           `json:"seq"`
-	TurnEpoch int64           `json:"turn_epoch,omitempty"`
-	Role      Role            `json:"role"`
-	Blocks    []ContentBlock  `json:"blocks"`
-	Native    *NativeEnvelope `json:"native,omitempty"`
-	Usage     *Usage          `json:"usage,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
+	HistoryScope string          `json:"history_scope,omitempty"`
+	ID           string          `json:"id"`
+	Seq          int64           `json:"seq"`
+	TurnEpoch    int64           `json:"turn_epoch,omitempty"`
+	Role         Role            `json:"role"`
+	Blocks       []ContentBlock  `json:"blocks"`
+	Native       *NativeEnvelope `json:"native,omitempty"`
+	Usage        *Usage          `json:"usage,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
 }
 
 func (m Message) TextContent() string {
@@ -208,17 +211,44 @@ type ToolChoice struct {
 	Name string `json:"name,omitempty"`
 }
 
+type UsageFields uint16
+
+const (
+	UsageInput UsageFields = 1 << iota
+	UsageCacheRead
+	UsageCacheWrite
+	UsageCacheWrite5m
+	UsageCacheWrite1h
+	UsageOutput
+	UsageReasoning
+	UsageTotal
+)
+
 type Usage struct {
-	InputTokens         int64   `json:"input_tokens"`
-	CachedInputTokens   int64   `json:"cached_input_tokens,omitempty"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens,omitempty"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens,omitempty"`
-	TotalTokens         int64   `json:"total_tokens,omitempty"`
-	CostUSD             float64 `json:"cost_usd,omitempty"`
+	Reported              UsageFields `json:"reported,omitempty"`
+	CacheCreation5mTokens int64       `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1hTokens int64       `json:"cache_creation_1h_tokens,omitempty"`
+	InputTokens           int64       `json:"input_tokens"`
+	CachedInputTokens     int64       `json:"cached_input_tokens,omitempty"`
+	CacheCreationTokens   int64       `json:"cache_creation_tokens,omitempty"`
+	OutputTokens          int64       `json:"output_tokens"`
+	ReasoningTokens       int64       `json:"reasoning_tokens,omitempty"`
+	TotalTokens           int64       `json:"total_tokens,omitempty"`
+	CostUSD               float64     `json:"cost_usd,omitempty"`
+}
+
+// SetReported applies a cumulative counter when it is present, including zero.
+func (u *Usage) SetReported(field UsageFields, target, value *int64) {
+	if value != nil {
+		*target = *value
+		u.Reported |= field
+	}
 }
 
 func (u *Usage) Add(other Usage) {
+	u.Reported |= other.Reported
+	u.CacheCreation5mTokens += other.CacheCreation5mTokens
+	u.CacheCreation1hTokens += other.CacheCreation1hTokens
 	u.InputTokens += other.InputTokens
 	u.CachedInputTokens += other.CachedInputTokens
 	u.CacheCreationTokens += other.CacheCreationTokens
@@ -229,6 +259,8 @@ func (u *Usage) Add(other Usage) {
 }
 
 type CompactionCheckpoint struct {
+	HistoryScope    string            `json:"history_scope,omitempty"`
+	ReplayScope     string            `json:"replay_scope,omitempty"`
 	ID              string            `json:"id"`
 	ThreadID        string            `json:"thread_id"`
 	CompactionSeq   int64             `json:"compaction_seq"`

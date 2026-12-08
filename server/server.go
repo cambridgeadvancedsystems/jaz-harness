@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 	"github.com/cambridgeadvancedsystems/jaz-harness/store"
 )
@@ -279,16 +280,16 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
-	cp, did, err := s.engine.CompactThread(r.Context(), r.PathValue("id"))
+	cp, did, requests, err := s.engine.CompactThreadMeasured(r.Context(), r.PathValue("id"), "", provider.Diagnostics{})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "thread not found")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "requests": requests})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"compacted": did, "checkpoint": cp})
+	writeJSON(w, http.StatusOK, map[string]any{"compacted": did, "checkpoint": cp, "requests": requests})
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {

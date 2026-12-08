@@ -2,7 +2,6 @@ package gemini
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,43 +12,9 @@ import (
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/google/uuid"
 )
 
 const WireFormatInteractions = "gemini_interactions"
-
-// streamInteractions speaks Google's stateless Vertex v1beta1 Interactions API
-// (`store: false`, `stream: true`) using the steps-based `step_list` wire format,
-// natively combining `google_search`, `url_context`, and custom `function` tools
-// with signed step circulation and `continuation_token` support for Gemini 4.
-func (c *Client) streamInteractions(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
-	body, err := c.buildInteractionsRequestBody(req)
-	if err != nil {
-		return provider.Response{}, err
-	}
-	endpoint, err := c.interactionsEndpoint()
-	if err != nil {
-		return provider.Response{}, err
-	}
-
-	resp, err := c.doHTTP(ctx, endpoint, body)
-	if err != nil {
-		return provider.Response{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, provider.DefaultMaxErrorBodyBytes))
-		return provider.Response{}, &provider.APIError{
-			Provider:   c.ID(),
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(rawErr)),
-			RetryAfter: provider.ParseRetryAfter(resp.Header),
-		}
-	}
-
-	return parseInteractionsSSE(resp.Body, c.ID(), req.Model, emit)
-}
 
 func (c *Client) interactionsEndpoint() (string, error) {
 	base := stripLegacyOpenAPISuffix(c.cfg.BaseURL)
@@ -78,6 +43,7 @@ func (c *Client) interactionsEndpoint() (string, error) {
 }
 
 func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, errors.New("gemini interactions: model is required")
 	}
@@ -275,25 +241,25 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 }
 
 type interactionStepAcc struct {
-	stepType    string
-	id          string
-	name        string
-	signature   string
-	initialArgs json.RawMessage
-	textBuf     strings.Builder
-	thoughtBuf  strings.Builder
-	argsBuf     strings.Builder
-	stepMap     map[string]any
-	citations   []schema.Citation
+	stepType   string
+	id         string
+	name       string
+	signature  string
+	textBuf    strings.Builder
+	thoughtBuf strings.Builder
+	argsBuf    strings.Builder
+	stepMap    map[string]any
 }
 
-func parseInteractionsSSE(r io.Reader, providerID, fallbackModel string, emit provider.StreamCallback) (provider.Response, error) {
+func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace string, emit provider.StreamCallback) (provider.Response, error) {
 	var (
 		interactionID     string
 		model             = fallbackModel
 		stopReason        = "completed"
 		continuationToken string
 		usage             schema.Usage
+		input             geminiUsageInput
+		sawDone           bool
 		steps             = make(map[int]*interactionStepAcc)
 		completedSteps    []json.RawMessage
 	)
@@ -319,12 +285,12 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel string, emit pr
 				Steps             []json.RawMessage `json:"steps"`
 				Outputs           []json.RawMessage `json:"outputs"`
 				Usage             *struct {
-					TotalInputTokens   int64 `json:"total_input_tokens"`
-					TotalCachedTokens  int64 `json:"total_cached_tokens"`
-					TotalOutputTokens  int64 `json:"total_output_tokens"`
-					TotalThoughtTokens int64 `json:"total_thought_tokens"`
-					TotalToolUseTokens int64 `json:"total_tool_use_tokens"`
-					TotalTokens        int64 `json:"total_tokens"`
+					TotalInputTokens   *int64 `json:"total_input_tokens"`
+					TotalCachedTokens  *int64 `json:"total_cached_tokens"`
+					TotalOutputTokens  *int64 `json:"total_output_tokens"`
+					TotalThoughtTokens *int64 `json:"total_thought_tokens"`
+					TotalToolUseTokens *int64 `json:"total_tool_use_tokens"`
+					TotalTokens        *int64 `json:"total_tokens"`
 				} `json:"usage"`
 			} `json:"interaction"`
 			Delta *struct {
@@ -340,41 +306,46 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel string, emit pr
 			return nil
 		}
 
-		switch ev.EventType {
-		case "interaction.created":
-			if ev.Interaction != nil {
-				if ev.Interaction.ID != "" {
-					interactionID = ev.Interaction.ID
-				}
-				if ev.Interaction.Model != "" {
-					model = ev.Interaction.Model
-				}
+		if ev.Interaction != nil {
+			if ev.Interaction.ID != "" {
+				interactionID = ev.Interaction.ID
 			}
+			if ev.Interaction.Model != "" {
+				model = ev.Interaction.Model
+			}
+			if u := ev.Interaction.Usage; u != nil {
+				input.apply(&usage, u.TotalInputTokens, u.TotalToolUseTokens, u.TotalCachedTokens, u.TotalOutputTokens, u.TotalThoughtTokens, u.TotalTokens)
+			}
+		}
+		switch ev.EventType {
 		case "step.start":
 			var st struct {
-				Type      string          `json:"type"`
-				ID        string          `json:"id"`
-				CallID    string          `json:"call_id"`
-				Name      string          `json:"name"`
-				Signature string          `json:"signature"`
-				Arguments json.RawMessage `json:"arguments"`
+				Type      string `json:"type"`
+				ID        string `json:"id"`
+				CallID    string `json:"call_id"`
+				Name      string `json:"name"`
+				Signature string `json:"signature"`
 			}
 			if json.Unmarshal(ev.Step, &st) != nil {
 				return nil
 			}
 			var stepMap map[string]any
-			_ = json.Unmarshal(ev.Step, &stepMap)
+			decoder := json.NewDecoder(bytes.NewReader(ev.Step))
+			decoder.UseNumber()
+			_ = decoder.Decode(&stepMap)
 			id := st.ID
 			if id == "" {
 				id = st.CallID
 			}
+			if id == "" && st.Type == "function_call" {
+				id = provider.MissingCallID("icall_", provider.ReplayScope(namespace, interactionID), ev.Index, ev.Step)
+			}
 			acc := &interactionStepAcc{
-				stepType:    st.Type,
-				id:          id,
-				name:        st.Name,
-				signature:   st.Signature,
-				initialArgs: append(json.RawMessage(nil), st.Arguments...),
-				stepMap:     stepMap,
+				stepType:  st.Type,
+				id:        id,
+				name:      st.Name,
+				signature: st.Signature,
+				stepMap:   stepMap,
 			}
 			steps[ev.Index] = acc
 			if emit != nil {
@@ -439,147 +410,62 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel string, emit pr
 				}
 			}
 		case "interaction.completed", "interaction.complete":
+			sawDone = true
 			if ev.Interaction != nil {
-				if ev.Interaction.ID != "" {
-					interactionID = ev.Interaction.ID
-				}
-				if ev.Interaction.Model != "" {
-					model = ev.Interaction.Model
-				}
 				if ev.Interaction.Status != "" {
 					stopReason = ev.Interaction.Status
 				}
 				continuationToken = ev.Interaction.ContinuationToken
-				if ev.Interaction.Usage != nil {
-					u := ev.Interaction.Usage
-					usage.InputTokens = u.TotalInputTokens + u.TotalToolUseTokens
-					usage.CachedInputTokens = u.TotalCachedTokens
-					usage.OutputTokens = u.TotalOutputTokens
-					usage.ReasoningTokens = u.TotalThoughtTokens
-					usage.TotalTokens = u.TotalTokens
-					if usage.TotalTokens == 0 {
-						usage.TotalTokens = usage.InputTokens + u.TotalOutputTokens + u.TotalThoughtTokens
-					}
-				}
-				for _, rawSt := range ev.Interaction.Steps {
-					completedSteps = append(completedSteps, append(json.RawMessage(nil), rawSt...))
-				}
-				if len(completedSteps) == 0 {
-					for _, rawOut := range ev.Interaction.Outputs {
-						completedSteps = append(completedSteps, append(json.RawMessage(nil), rawOut...))
-					}
+				completedSteps = ev.Interaction.Outputs
+				if completedSteps == nil {
+					completedSteps = ev.Interaction.Steps
 				}
 			}
+		case "interaction.failed", "error":
+			return errors.New(providerID + " interaction failed")
 		}
 		return nil
 	})
 	if err != nil {
-		return provider.Response{}, err
+		return provider.Response{ID: interactionID, Model: model, Usage: usage}, err
 	}
-
-	indices := make([]int, 0, len(steps))
-	for idx := range steps {
-		indices = append(indices, idx)
+	if !sawDone || stopReason == "failed" {
+		return provider.Response{ID: interactionID, Model: model, Usage: usage}, errors.New(providerID + " interaction did not complete")
 	}
-	sort.Ints(indices)
 
 	var (
 		canonical []schema.ContentBlock
 		rawItems  []json.RawMessage
 	)
-
-	for _, idx := range indices {
-		st := steps[idx]
-		switch st.stepType {
-		case "thought":
-			stepObj := map[string]any{"type": "thought"}
-			if st.signature != "" {
-				stepObj["signature"] = st.signature
-			}
-			if st.thoughtBuf.Len() > 0 {
-				stepObj["summary"] = []map[string]any{{"type": "text", "text": st.thoughtBuf.String()}}
-			}
-			raw, _ := json.Marshal(stepObj)
-			rawItems = append(rawItems, raw)
-			canonical = append(canonical, schema.ContentBlock{
-				Type:            schema.BlockThinking,
-				Thinking:        st.thoughtBuf.String(),
-				ThoughtSignBlob: st.signature,
-				ProviderOpaque:  raw,
-			})
-		case "model_output":
-			text := st.textBuf.String()
-			if text == "" {
-				continue
-			}
-			stepObj := map[string]any{
-				"type":    "model_output",
-				"content": []map[string]any{{"type": "text", "text": text}},
-			}
-			raw, _ := json.Marshal(stepObj)
-			rawItems = append(rawItems, raw)
-			canonical = append(canonical, schema.ContentBlock{
-				Type:      schema.BlockText,
-				Text:      text,
-				Citations: st.citations,
-			})
-		case "function_call":
-			cid := st.id
-			if cid == "" {
-				cid = "icall_" + uuid.NewString()[:8]
-			}
-			rawArgs := strings.TrimSpace(st.argsBuf.String())
-			if rawArgs == "" && len(bytes.TrimSpace(st.initialArgs)) > 0 {
-				rawArgs = string(st.initialArgs)
-			}
-			cleanArgs := provider.SanitizeToolArgsJSON([]byte(rawArgs))
-			stepObj := map[string]any{
-				"type":      "function_call",
-				"id":        cid,
-				"name":      st.name,
-				"arguments": provider.DecodeToolArgsObject([]byte(cleanArgs)),
-			}
-			raw, _ := json.Marshal(stepObj)
-			rawItems = append(rawItems, raw)
-			canonical = append(canonical, schema.ContentBlock{
-				Type:            schema.BlockToolCall,
-				CallID:          cid,
-				Name:            st.name,
-				Arguments:       json.RawMessage(cleanArgs),
-				ThoughtSignBlob: st.signature,
-			})
-		case "google_search_call", "url_context_call", "code_execution_call":
-			if len(st.stepMap) > 0 {
-				raw, _ := json.Marshal(st.stepMap)
-				rawItems = append(rawItems, raw)
-				canonical = append(canonical, schema.ContentBlock{
-					Type:           schema.BlockHostedToolCall,
-					CallID:         st.id,
-					Name:           st.stepType,
-					ProviderOpaque: raw,
-				})
-			}
-		case "google_search_result", "url_context_result", "code_execution_result":
-			if len(st.stepMap) > 0 {
-				raw, _ := json.Marshal(st.stepMap)
-				rawItems = append(rawItems, raw)
-				canonical = append(canonical, schema.ContentBlock{
-					Type:           schema.BlockHostedToolResult,
-					CallID:         st.id,
-					Name:           st.stepType,
-					ProviderOpaque: raw,
-				})
-			}
+	callScope := provider.ReplayScope(namespace, interactionID)
+	appendStep := func(raw json.RawMessage, ordinal int, fallbackID string) {
+		step, blocks := projectInteractionStep(raw, callScope, ordinal, fallbackID)
+		if step != nil {
+			rawItems = append(rawItems, step)
+			canonical = append(canonical, blocks...)
 		}
 	}
+	if completedSteps != nil {
+		for i, step := range completedSteps {
+			var id string
+			if st := steps[i]; st != nil {
+				id = st.id
+			}
+			appendStep(step, i, id)
+		}
+	} else {
+		indices := make([]int, 0, len(steps))
+		for idx := range steps {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for _, idx := range indices {
+			st := steps[idx]
+			appendStep(st.wireStep(), idx, st.id)
+		}
+	}
+	attachInteractionsCitations(rawItems, canonical)
 
-	if len(rawItems) == 0 && len(completedSteps) > 0 {
-		rawItems = completedSteps
-	}
-	attachInteractionsCitations(steps, canonical)
-	if interactionID == "" {
-		interactionID = "int_" + uuid.NewString()[:12]
-	}
 	return provider.Response{
 		ID:                interactionID,
 		Model:             model,
@@ -614,7 +500,7 @@ func buildInteractionsImagePart(img schema.ImageSource) map[string]any {
 	return nil
 }
 
-func attachInteractionsCitations(steps map[int]*interactionStepAcc, canonical []schema.ContentBlock) {
+func attachInteractionsCitations(steps []json.RawMessage, canonical []schema.ContentBlock) {
 	lastTextIdx := -1
 	for i := range canonical {
 		if canonical[i].Type == schema.BlockText {
@@ -625,25 +511,17 @@ func attachInteractionsCitations(steps map[int]*interactionStepAcc, canonical []
 		return
 	}
 	seen := map[string]bool{}
-	for _, c := range canonical[lastTextIdx].Citations {
-		if c.URL != "" {
-			seen[c.URL] = true
+	for _, step := range steps {
+		var result struct {
+			Type   string `json:"type"`
+			Result any    `json:"result"`
 		}
-	}
-	indices := make([]int, 0, len(steps))
-	for idx := range steps {
-		indices = append(indices, idx)
-	}
-	sort.Ints(indices)
-	for _, idx := range indices {
-		st := steps[idx]
-		if st.stepType != "google_search_result" && st.stepType != "url_context_result" {
+		if json.Unmarshal(step, &result) != nil {
 			continue
 		}
-		if st.stepMap == nil {
-			continue
+		if result.Type == "google_search_result" || result.Type == "url_context_result" {
+			collectCitationsFromAny(result.Result, seen, &canonical[lastTextIdx].Citations)
 		}
-		collectCitationsFromAny(st.stepMap["result"], seen, &canonical[lastTextIdx].Citations)
 	}
 }
 

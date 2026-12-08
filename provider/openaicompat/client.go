@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -14,7 +15,6 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/google/uuid"
 )
 
 const (
@@ -81,6 +81,7 @@ func New(cfg Config) *Client {
 		}
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.ExtraHeaders = maps.Clone(cfg.ExtraHeaders)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
@@ -100,6 +101,7 @@ func (c *Client) ID() string         { return c.cfg.ProviderID }
 func (c *Client) WireFormat() string { return WireFormat }
 
 func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, errors.New("openaicompat: model is required")
 	}
@@ -155,7 +157,7 @@ func (c *Client) buildChatToolChoice(tc *schema.ToolChoice) any {
 	return nil
 }
 
-func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
+func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
 	if c.cfg.BaseURL == "" {
 		return provider.Response{}, errors.New("openaicompat: BaseURL is required")
 	}
@@ -164,6 +166,16 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		return provider.Response{}, err
 	}
 	endpoint := c.cfg.BaseURL + "/chat/completions"
+	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+	owner := provider.ReplayScope(c.cfg.APIKey, string(headers))
+	if c.cfg.AWS != nil {
+		owner = provider.ReplayScope(owner, c.cfg.AWS.AccessKeyID)
+	}
+	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
+	policy := req.ResolvePrefix().SystemPrompt
+	wire := provider.WirePrefix{Tools: []string{"tools", "tool_choice"}, History: "messages", PolicyAtHead: strings.TrimSpace(policy) != ""}
+	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, wire)
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 
 	resp, err := provider.DoWithRetry(ctx, 3, func(_ int) (*http.Response, error) {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -188,7 +200,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		} else if c.cfg.APIKey != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 		}
-		return c.httpClient.Do(httpReq)
+		return provider.DoHTTP(c.httpClient, httpReq)
 	})
 	if err != nil {
 		return provider.Response{}, err
@@ -205,7 +217,11 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		}
 	}
 
-	return parseChatSSE(resp.Body, c.ID(), req.Model, emit)
+	out, err = parseChatSSE(resp.Body, c.ID(), req.Model, emit)
+	if out.Native != nil {
+		out.Native.ReplayScope = scope
+	}
+	return out, err
 }
 
 type tcAcc struct {
@@ -263,15 +279,15 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
-				PromptTokens        int64   `json:"prompt_tokens"`
-				CompletionTokens    int64   `json:"completion_tokens"`
-				TotalTokens         int64   `json:"total_tokens"`
+				PromptTokens        *int64  `json:"prompt_tokens"`
+				CompletionTokens    *int64  `json:"completion_tokens"`
+				TotalTokens         *int64  `json:"total_tokens"`
 				Cost                float64 `json:"cost"`
 				PromptTokensDetails *struct {
-					CachedTokens int64 `json:"cached_tokens"`
+					CachedTokens *int64 `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
 				CompletionTokensDetails *struct {
-					ReasoningTokens int64 `json:"reasoning_tokens"`
+					ReasoningTokens *int64 `json:"reasoning_tokens"`
 				} `json:"completion_tokens_details"`
 			} `json:"usage"`
 		}
@@ -286,20 +302,20 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 		}
 		if chunk.Usage != nil {
 			u := chunk.Usage
-			usage.InputTokens = u.PromptTokens
-			usage.OutputTokens = u.CompletionTokens
-			usage.TotalTokens = u.TotalTokens
-			if usage.TotalTokens == 0 {
-				usage.TotalTokens = u.PromptTokens + u.CompletionTokens
+			usage.SetReported(schema.UsageInput, &usage.InputTokens, u.PromptTokens)
+			usage.SetReported(schema.UsageOutput, &usage.OutputTokens, u.CompletionTokens)
+			usage.SetReported(schema.UsageTotal, &usage.TotalTokens, u.TotalTokens)
+			if usage.Reported&schema.UsageTotal == 0 {
+				usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 			}
 			if u.Cost > 0 {
 				usage.CostUSD = u.Cost
 			}
 			if u.PromptTokensDetails != nil {
-				usage.CachedInputTokens = u.PromptTokensDetails.CachedTokens
+				usage.SetReported(schema.UsageCacheRead, &usage.CachedInputTokens, u.PromptTokensDetails.CachedTokens)
 			}
 			if u.CompletionTokensDetails != nil {
-				usage.ReasoningTokens = u.CompletionTokensDetails.ReasoningTokens
+				usage.SetReported(schema.UsageReasoning, &usage.ReasoningTokens, u.CompletionTokensDetails.ReasoningTokens)
 			}
 		}
 
@@ -328,7 +344,7 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 				if !ok {
 					id := tc.ID
 					if id == "" {
-						id = "call_" + uuid.NewString()[:8]
+						id = provider.MissingCallID("call_", respID, tc.Index, []byte(tc.Function.Name))
 					}
 					acc = &tcAcc{
 						index: tc.Index,
@@ -355,7 +371,7 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 		return nil
 	})
 	if err != nil {
-		return provider.Response{}, err
+		return provider.Response{ID: respID, Model: model, Usage: usage}, err
 	}
 
 	var blocks []schema.ContentBlock
@@ -419,7 +435,7 @@ func buildChatMessages(systemPrompt string, msgs []schema.Message) []map[string]
 			switch b.Type {
 			case schema.BlockCompaction:
 				if b.Text != "" {
-					out = append(out, map[string]any{"role": "system", "content": b.Text})
+					out = append(out, map[string]any{"role": "user", "content": b.Text})
 				}
 			case schema.BlockText:
 				if b.Text != "" {

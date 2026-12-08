@@ -41,6 +41,7 @@ type CodexTokenSet struct {
 }
 
 type CodexCredentials struct {
+	Subject     string
 	AccessToken string
 	AccountID   string
 	ExpiresAt   time.Time
@@ -199,6 +200,7 @@ func (m *CodexOAuthManager) Credentials(ctx context.Context) (CodexCredentials, 
 	return CodexCredentials{
 		AccessToken: m.file.Tokens.AccessToken,
 		AccountID:   accountID,
+		Subject:     codexSubject(m.file.Tokens.AccessToken, m.file.Tokens.IDToken),
 		ExpiresAt:   exp,
 	}, nil
 }
@@ -225,6 +227,7 @@ func (m *CodexOAuthManager) ForceRefresh(ctx context.Context) (CodexCredentials,
 	return CodexCredentials{
 		AccessToken: m.file.Tokens.AccessToken,
 		AccountID:   accountID,
+		Subject:     codexSubject(m.file.Tokens.AccessToken, m.file.Tokens.IDToken),
 		ExpiresAt:   extractJWTExpiry(m.file.Tokens.AccessToken),
 	}, nil
 }
@@ -277,8 +280,8 @@ func (m *CodexOAuthManager) refreshLocked(ctx context.Context) error {
 	if refreshed.RefreshToken != "" {
 		m.file.Tokens.RefreshToken = refreshed.RefreshToken
 	}
-	if m.file.Tokens.AccountID == "" {
-		m.file.Tokens.AccountID = extractChatGPTAccountID(m.file.Tokens.AccessToken, m.file.Tokens.IDToken)
+	if account := extractChatGPTAccountID(refreshed.AccessToken, refreshed.IDToken); account != "" {
+		m.file.Tokens.AccountID = account
 	}
 	now := m.nowFn().UTC()
 	m.file.LastRefresh = &now
@@ -484,6 +487,21 @@ func extractChatGPTAccountID(tokens ...string) string {
 		}
 		if acct, ok := claims["chatgpt_account_id"].(string); ok && strings.TrimSpace(acct) != "" {
 			return strings.TrimSpace(acct)
+		}
+	}
+	return ""
+}
+
+func codexSubject(tokens ...string) string {
+	for _, token := range tokens {
+		claims := decodeJWTPayload(token)
+		if info, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
+			if subject, ok := info["chatgpt_user_id"].(string); ok && subject != "" {
+				return subject
+			}
+		}
+		if subject, ok := claims["sub"].(string); ok && subject != "" {
+			return subject
 		}
 	}
 	return ""

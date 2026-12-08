@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
@@ -13,22 +14,42 @@ import (
 
 // streamTurnStep keeps the original request intact throughout a Gemini
 // continuation chain. Only the final logical response can start local tools.
-func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Request, emit provider.StreamCallback, onResponse func(schema.Usage) schema.Usage, nextStep func() error) (provider.Response, error) {
-	resp, err := p.Stream(ctx, req, emit)
-	if err != nil {
-		return provider.Response{}, err
+func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Request, emit provider.StreamCallback, meter *turnMeter, nextStep func() error) (provider.Response, error) {
+	send := func(kind string) (provider.Response, error) {
+		req.Diagnostics = meter.next(kind)
+		resp, err := p.Stream(ctx, req, emit)
+		resp.Usage = meter.record(ctx, resp.Requests, resp.Usage)
+		return resp, err
 	}
-	resp.Usage = onResponse(resp.Usage)
+	resp, err := send("generation")
+	if err != nil {
+		return resp, err
+	}
+	if resp.ContextInputTokens == 0 {
+		resp.ContextInputTokens = resp.Usage.InputTokens
+	}
+
+	if resp.ContinuationToken != "" {
+		if resp.Native != nil {
+			req.ContinuationScope = resp.Native.ReplayScope
+		}
+		req.Metadata = maps.Clone(req.Metadata)
+		if req.Metadata == nil {
+			req.Metadata = make(map[string]string, 1)
+		}
+	}
 	for token := strings.TrimSpace(resp.ContinuationToken); token != ""; token = strings.TrimSpace(resp.ContinuationToken) {
 		if err := nextStep(); err != nil {
-			return provider.Response{}, err
+			return resp, err
 		}
-		req.Metadata = map[string]string{"continuation_token": token}
-		next, err := p.Stream(ctx, req, emit)
+		req.Metadata["continuation_token"] = token
+		next, err := send("continuation")
 		if err != nil {
-			return provider.Response{}, err
+			return next, err
 		}
-		next.Usage = onResponse(next.Usage)
+		if prior, current := resp.Native, next.Native; prior != nil && current != nil && prior.ReplayScope != current.ReplayScope {
+			return next, fmt.Errorf("provider replay affinity changed during continuation")
+		}
 		resp = combineContinuation(resp, next)
 	}
 	return resp, nil
@@ -37,11 +58,13 @@ func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Reque
 func combineContinuation(prior, next provider.Response) provider.Response {
 	next.Blocks = append(prior.Blocks, next.Blocks...)
 	next.Usage.Add(prior.Usage)
+	next.ContextInputTokens = prior.ContextInputTokens
 	switch {
 	case next.Native == nil:
 		next.Native = prior.Native
 	case prior.Native != nil:
 		native := *next.Native
+		native.Continued = true
 		native.RawItems = make([]json.RawMessage, 0, len(prior.Native.RawItems)+len(native.RawItems))
 		native.RawItems = append(native.RawItems, prior.Native.RawItems...)
 		native.RawItems = append(native.RawItems, next.Native.RawItems...)
@@ -50,7 +73,7 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 	return next
 }
 
-func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, epoch int64, wireFormat string, prevSeq int64, resp provider.Response, visibleBefore []schema.Message) ([]schema.ContentBlock, *schema.NativeEnvelope, bool, error) {
+func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, epoch int64, wireFormat, scope string, prevSeq int64, resp provider.Response, visibleBefore []schema.Message) ([]schema.ContentBlock, *schema.NativeEnvelope, bool, error) {
 	var compacted, remaining []schema.ContentBlock
 	for _, block := range resp.Blocks {
 		if block.Type == schema.BlockCompaction {
@@ -79,12 +102,16 @@ func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, 
 	}
 	checkpoint := schema.CompactionCheckpoint{
 		ThreadID:        th.ID,
+		HistoryScope:    scope,
 		ReplacesUpToSeq: prevSeq,
 		Provider:        th.Provider,
 		WireFormat:      wireFormat,
 		SummaryText:     summary,
 		OpaqueItems:     opaque,
 		TokensBefore:    resp.Usage.InputTokens,
+	}
+	if resp.Native != nil {
+		checkpoint.ReplayScope = resp.Native.ReplayScope
 	}
 	if len(opaque) > 0 {
 		checkpoint.OpaqueItem = opaque[0]

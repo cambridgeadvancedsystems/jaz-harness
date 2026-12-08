@@ -1,15 +1,14 @@
 package openai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
@@ -23,13 +22,13 @@ const (
 	DefaultModel       = schema.DefaultOpenAIModel
 	WireFormat         = "openai_responses"
 	turnStateHeaderKey = "x-codex-turn-state"
-	maxStickyStates    = 1024
 )
 
 type Config struct {
 	ProviderID   string // "openai" | "codex_oauth" | "azure_openai"
 	BaseURL      string
 	APIKey       string
+	RelayMode    bool
 	CodexOAuth   *auth.CodexOAuthManager
 	ExtraHeaders map[string]string
 	HTTPClient   *http.Client
@@ -39,9 +38,6 @@ type Config struct {
 type Client struct {
 	cfg        Config
 	httpClient *http.Client
-
-	stateMu    sync.Mutex
-	turnStates map[string]string
 }
 
 func New(cfg Config) *Client {
@@ -60,6 +56,7 @@ func New(cfg Config) *Client {
 		}
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.ExtraHeaders = maps.Clone(cfg.ExtraHeaders)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
@@ -67,25 +64,26 @@ func New(cfg Config) *Client {
 	return &Client{
 		cfg:        cfg,
 		httpClient: hc,
-		turnStates: make(map[string]string),
 	}
 }
 
 func (c *Client) ID() string         { return c.cfg.ProviderID }
 func (c *Client) WireFormat() string { return WireFormat }
 func (c *Client) isCodexOAuth() bool { return c.cfg.CodexOAuth != nil }
+func (c *Client) isCodexRoute() bool { return c.isCodexOAuth() || c.ID() == "codex_oauth" }
 
 func (c *Client) dialect() responses.Dialect {
 	return responses.Dialect{
 		ProviderID:               c.ID(),
 		WireFormat:               WireFormat,
-		AllowImageGenerationTool: !c.isCodexOAuth(),
+		AllowImageGenerationTool: !c.isCodexRoute(),
 		AllowXSearchTool:         false,
 		AllowOriginalDetail:      true,
 	}
 }
 
 func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, errors.New("openai: model is required")
 	}
@@ -99,13 +97,13 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 	}
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		payload["instructions"] = req.SystemPrompt
-	} else if c.isCodexOAuth() {
+	} else if c.isCodexRoute() {
 		payload["instructions"] = "You are a helpful assistant."
 	}
 	if req.CacheKey != "" {
 		payload["prompt_cache_key"] = req.CacheKey
 	}
-	if req.MaxOutputTokens > 0 && !c.isCodexOAuth() {
+	if req.MaxOutputTokens > 0 && !c.isCodexRoute() {
 		payload["max_output_tokens"] = req.MaxOutputTokens
 	}
 	if req.Temperature != nil && req.ReasoningEffort == "" {
@@ -126,7 +124,7 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 	if tc := responses.BuildToolChoice(req.ToolChoice); tc != nil {
 		payload["tool_choice"] = tc
 	}
-	if req.Compaction != nil && req.Compaction.Enabled && !c.isCodexOAuth() {
+	if req.Compaction != nil && req.Compaction.Enabled && !c.isCodexRoute() {
 		cm := map[string]any{"type": "compaction"}
 		if req.Compaction.TriggerTokens > 0 {
 			cm["compact_threshold"] = req.Compaction.TriggerTokens
@@ -136,153 +134,112 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 	return json.Marshal(payload)
 }
 
-func (c *Client) getTurnState(sessionKey string) string {
-	if sessionKey == "" {
-		return ""
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	return c.turnStates[sessionKey]
-}
-
-func (c *Client) setTurnState(sessionKey, state string) {
-	if sessionKey == "" || state == "" {
-		return
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if len(c.turnStates) >= maxStickyStates {
-		clear(c.turnStates)
-	}
-	c.turnStates[sessionKey] = state
-}
-
-func (c *Client) applyHeaders(ctx context.Context, httpReq *http.Request, accept, sessionKey string, forceRefresh bool) error {
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", accept)
-	if sessionKey != "" {
-		httpReq.Header.Set("session_id", sessionKey)
-		if turnState := c.getTurnState(sessionKey); turnState != "" {
-			httpReq.Header.Set(turnStateHeaderKey, turnState)
-		}
-	}
-	for k, v := range c.cfg.ExtraHeaders {
-		httpReq.Header.Set(k, v)
-	}
+func (c *Client) credentials(ctx context.Context) (auth.CodexCredentials, error) {
 	if c.isCodexOAuth() {
-		var creds auth.CodexCredentials
-		var err error
-		if forceRefresh {
-			creds, err = c.cfg.CodexOAuth.ForceRefresh(ctx)
-		} else {
-			creds, err = c.cfg.CodexOAuth.Credentials(ctx)
-		}
-		if err != nil {
-			return err
-		}
-		httpReq.Header.Set("Authorization", "Bearer "+creds.AccessToken)
-		if creds.AccountID != "" {
-			httpReq.Header.Set("chatgpt-account-id", creds.AccountID)
-		}
-		originator := c.cfg.Originator
-		if originator == "" {
-			originator = "codex_cli_rs"
-		}
-		httpReq.Header.Set("originator", originator)
-		return nil
+		return c.cfg.CodexOAuth.Credentials(ctx)
 	}
-	if c.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-	return nil
+	return auth.CodexCredentials{AccessToken: c.cfg.APIKey}, nil
 }
 
-func (c *Client) doAuthenticated(ctx context.Context, endpoint string, body []byte, accept, sessionKey string) (*http.Response, error) {
-	return c.doAuthenticatedWithContentType(ctx, endpoint, body, "application/json", accept, sessionKey)
+func (c *Client) owner(creds auth.CodexCredentials, scope string) string {
+	if c.isCodexOAuth() && (creds.AccountID != "" || creds.Subject != "") {
+		return provider.ReplayScope(creds.AccountID, creds.Subject)
+	}
+	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+	credential := creds.AccessToken
+	if c.cfg.RelayMode && scope != "" {
+		credential = ""
+	}
+	return provider.ReplayScope(credential, string(headers))
 }
 
 func (c *Client) doAuthenticatedWithContentType(ctx context.Context, endpoint string, body []byte, contentType, accept, sessionKey string) (*http.Response, error) {
-	refreshed := false
-	return provider.DoWithRetry(ctx, 3, func(_ int) (*http.Response, error) {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		if err := c.applyHeaders(ctx, httpReq, accept, sessionKey, refreshed); err != nil {
-			return nil, err
-		}
-		if contentType != "" {
-			httpReq.Header.Set("Content-Type", contentType)
-		}
-		resp, err := c.httpClient.Do(httpReq)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode == http.StatusUnauthorized && c.isCodexOAuth() && !refreshed {
-			resp.Body.Close()
-			refreshed = true
-			retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-			if rerr != nil {
-				return nil, rerr
-			}
-			if rerr := c.applyHeaders(ctx, retryReq, accept, sessionKey, true); rerr != nil {
-				return nil, rerr
-			}
-			if contentType != "" {
-				retryReq.Header.Set("Content-Type", contentType)
-			}
-			return c.httpClient.Do(retryReq)
-		}
-		return resp, nil
-	})
+	creds, err := c.credentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.send(ctx, endpoint, body, contentType, accept, sessionKey, creds, nil, "")
 }
 
-func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
-	body, err := c.buildRequestBody(req, true)
+func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
+	creds, err := c.credentials(ctx)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
+	scope := req.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds, req.AuthorizationScope))
+	wireReq := req
+	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
+	body, err := c.buildRequestBody(wireReq, true)
+	if err != nil {
+		return out, err
+	}
+	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, responsesPrefix)
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 	sessionKey := req.ThreadID
 	if sessionKey == "" {
 		sessionKey = req.CacheKey
 	}
-	resp, err := c.doAuthenticated(ctx, c.cfg.BaseURL+"/responses", body, "text/event-stream", sessionKey)
+	resp, err := c.send(ctx, c.cfg.BaseURL+"/responses", body, "application/json", "text/event-stream", sessionKey, creds, req.TurnState, scope)
 	if err != nil {
-		return provider.Response{}, err
+		return out, err
 	}
 	defer resp.Body.Close()
-
-	if sticky := strings.TrimSpace(resp.Header.Get(turnStateHeaderKey)); sticky != "" {
-		c.setTurnState(sessionKey, sticky)
-	}
-
 	if resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return provider.Response{}, &provider.APIError{
-			Provider:   c.ID(),
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(rawErr)),
-			RetryAfter: provider.ParseRetryAfter(resp.Header),
-		}
+		return out, c.apiError(resp)
 	}
-
-	return responses.ParseSSE(resp.Body, c.dialect(), req.Model, emit)
+	dialect := c.dialect()
+	dialect.CallNamespace = provider.CallNamespace(scope, body)
+	out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
+	if out.Native != nil {
+		out.Native.ReplayScope = scope
+	}
+	return out, err
 }
 
-func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (provider.CompactResponse, error) {
-	inputItems := stripConfigurationUpdateItems(responses.BuildInputItems(req.Messages, WireFormat))
+var responsesPrefix = provider.WirePrefix{
+	Policy:  "instructions",
+	Tools:   []string{"tools", "parallel_tool_calls", "tool_choice"},
+	History: "input",
+}
+
+func (c *Client) apiError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, provider.DefaultMaxErrorBodyBytes))
+	return &provider.APIError{Provider: c.ID(), StatusCode: resp.StatusCode,
+		Body: strings.TrimSpace(string(raw)), RetryAfter: provider.ParseRetryAfter(resp.Header)}
+}
+
+func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out provider.CompactResponse, err error) {
+	creds, err := c.credentials(ctx)
+	if err != nil {
+		return out, err
+	}
+	measure := provider.Request{
+		ThreadID: req.CacheKey, CacheKey: req.CacheKey, Model: req.Model,
+		AuthorizationScope: req.AuthorizationScope, Diagnostics: req.Diagnostics,
+		Messages: req.Messages,
+	}
+	measure.Diagnostics.Kind = "remote_compaction"
+	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds, req.AuthorizationScope))
+	inputItems := stripConfigurationUpdateItems(responses.BuildInputItemsWithDialect(provider.ScopeHistory(req.Messages, scope), c.dialect()))
 	payload := map[string]any{
 		"model": req.Model,
 		"input": inputItems,
 	}
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		payload["instructions"] = req.SystemPrompt
+	instructions := req.SystemPrompt
+	if req.Policy.Revision != "" {
+		instructions = req.Policy.Instructions
+		measure.Prefix = &provider.PromptPrefix{Policy: req.Policy}
+	}
+	if strings.TrimSpace(instructions) != "" {
+		payload["instructions"] = instructions
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return provider.CompactResponse{}, err
 	}
-	resp, err := c.doAuthenticated(ctx, c.cfg.BaseURL+"/responses/compact", body, "application/json", req.CacheKey)
+	ctx = provider.TraceRequest(ctx, measure, c.ID(), scope, body, responsesPrefix)
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, "", err) }()
+	resp, err := c.send(ctx, c.cfg.BaseURL+"/responses/compact", body, "application/json", "application/json", req.CacheKey, creds, nil, scope)
 	if err != nil {
 		return provider.CompactResponse{}, err
 	}
@@ -310,7 +267,7 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (prov
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return provider.CompactResponse{}, fmt.Errorf("decode responses/compact: %w", err)
 	}
-	var out provider.CompactResponse
+	out.ReplayScope = scope
 	if parsed.Usage != nil {
 		out.Usage = parsed.Usage.ToSchema()
 	}

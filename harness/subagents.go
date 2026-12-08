@@ -70,13 +70,19 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	if budget.maxSteps > 0 && budget.steps.Load() <= 1 {
 		return tools.Result{}, fmt.Errorf("insufficient remaining turn steps for delegation")
 	}
+	policy := e.stablePolicy()
+	if parent.Policy != nil {
+		policy = *parent.Policy
+	}
+	policy.Revision += "/delegate/v1"
+	policy.Instructions += "\n\nComplete the delegated task and report findings or edits concisely. Workspace paths are relative to the delegated directory."
 	cfg := Config{
 		MaxStepsPerTurn:        req.MaxSteps,
 		EnableNativeCache:      e.cfg.EnableNativeCache,
 		AutoCompact:            e.cfg.AutoCompact,
 		NativeServerCompaction: e.cfg.NativeServerCompaction,
 		CompactionConfig:       e.cfg.CompactionConfig,
-		BaseSystemPrompt:       e.cfg.BaseSystemPrompt + "\n\nComplete the delegated task and report findings or edits concisely. Workspace paths are relative to the delegated directory.",
+		Policy:                 policy,
 	}
 	child := New(cfg, store.NewMemoryStore(), e.providers, e.tools.ChildWorkspace(scope, writable), nil, nil)
 	childThread, err := child.CreateThread(ctx, schema.Thread{
@@ -93,9 +99,11 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 		maxOut = min(maxOut, modelLimit)
 	}
 	res, runErr := child.runTurn(ctx, TurnRequest{
-		ThreadID:        childThread.ID,
-		Prompt:          req.Prompt,
-		MaxOutputTokens: maxOut,
+		ThreadID:           childThread.ID,
+		Prompt:             req.Prompt,
+		MaxOutputTokens:    maxOut,
+		AuthorizationScope: parent.AuthorizationScope,
+		DiagnosticKey:      parent.DiagnosticKey,
 		Heartbeat: func(detail string) {
 			if parent.Heartbeat != nil {
 				budget.heartbeatMu.Lock()

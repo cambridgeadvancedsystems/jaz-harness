@@ -92,8 +92,10 @@ func TestOpenAIAndCodexOAuthNativeWireAndCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	turnState := provider.NewTurnState("thr_1", 1)
 	resp1, err := p.Stream(context.Background(), provider.Request{
 		ThreadID:        "thr_1",
+		TurnState:       turnState,
 		Model:           "gpt-5.4",
 		CacheKey:        "thr_1",
 		ReasoningEffort: "high",
@@ -106,11 +108,12 @@ func TestOpenAIAndCodexOAuthNativeWireAndCompaction(t *testing.T) {
 		t.Fatalf("expected cache key, session_id, and 80 cached tokens, got %+v", resp1.Usage)
 	}
 
-	// Second turn must replay encrypted reasoning verbatim AND echo x-codex-turn-state.
+	// The next step in the same logical turn replays reasoning and sticky state.
 	_, err = p.Stream(context.Background(), provider.Request{
-		ThreadID: "thr_1",
-		Model:    "gpt-5.4",
-		CacheKey: "thr_1",
+		ThreadID:  "thr_1",
+		TurnState: turnState,
+		Model:     "gpt-5.4",
+		CacheKey:  "thr_1",
 		Messages: []schema.Message{
 			{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}},
 			{Role: schema.RoleAssistant, Blocks: resp1.Blocks, Native: resp1.Native},
@@ -172,7 +175,7 @@ func TestOpenAICompactStripsConfigurationUpdateAndContextManagement(t *testing.T
 		t.Fatal(err)
 	}
 
-	_, err = p.Stream(context.Background(), provider.Request{
+	stream, err := p.Stream(context.Background(), provider.Request{
 		Model:      "gpt-5.4",
 		Compaction: &provider.CompactionConfig{Enabled: true, TriggerTokens: 200000},
 		Messages:   []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
@@ -191,7 +194,8 @@ func TestOpenAICompactStripsConfigurationUpdateAndContextManagement(t *testing.T
 			{
 				Role: schema.RoleAssistant,
 				Native: &schema.NativeEnvelope{
-					WireFormat: "openai_responses",
+					WireFormat:  "openai_responses",
+					ReplayScope: stream.Native.ReplayScope,
 					RawItems: []json.RawMessage{
 						json.RawMessage(`{"type":"configuration_update","reasoning":{"effort":"low"}}`),
 						json.RawMessage(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"kept"}]}`),
@@ -203,7 +207,7 @@ func TestOpenAICompactStripsConfigurationUpdateAndContextManagement(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(compactReqBody, "configuration_update") {
+	if strings.Contains(compactReqBody, "configuration_update") || !strings.Contains(compactReqBody, "kept") {
 		t.Fatalf("compact request must strip configuration_update items: %s", compactReqBody)
 	}
 	if len(res.OpaqueItems) != 1 || !strings.Contains(string(res.OpaqueItem), "enc_keep") {
@@ -547,6 +551,7 @@ func TestAnthropicBedrockAndVertexModes(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Vertex Claude OK\"}}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
 	}))
 	defer vertexSrv.Close()
 
@@ -634,13 +639,13 @@ func TestGemini4VertexV1Beta1CombinedToolsSignaturesAndRelay(t *testing.T) {
 		case 1:
 			firstPath = r.URL.Path
 			firstBody = string(body)
-			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Thinking step\",\"thoughtSignature\":\"GEM_SIG_999\"},{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"lookup\",\"args\":{\"q\":\"price\"}},\"thoughtSignature\":\"GEM_SIG_FC_1\"}]}}],\"usageMetadata\":{\"promptTokenCount\":200,\"toolUsePromptTokenCount\":40,\"cachedContentTokenCount\":150,\"candidatesTokenCount\":30}}\n\n")
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Thinking step\",\"thoughtSignature\":\"GEM_SIG_999\"},{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"lookup\",\"args\":{\"q\":\"price\"}},\"thoughtSignature\":\"GEM_SIG_FC_1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":200,\"toolUsePromptTokenCount\":40,\"cachedContentTokenCount\":150,\"candidatesTokenCount\":30}}\n\n")
 		case 2:
 			secondBody = string(body)
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"$42\",\"thoughtSignature\":\"GEM_SIG_TXT\"}]},\"finishReason\":\"STOP\",\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"uri\":\"https://docs.example.com\",\"title\":\"Pricing\"}}]},\"urlContextMetadata\":{\"urlMetadata\":[{\"retrievedUrl\":\"https://status.example.com\",\"urlRetrievalStatus\":\"URL_RETRIEVAL_STATUS_SUCCESS\"}]}}],\"usageMetadata\":{\"promptTokenCount\":260,\"cachedContentTokenCount\":200,\"candidatesTokenCount\":10}}\n\n")
 		default:
 			thirdBody = string(body)
-			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]}}]}\n\n")
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 		}
 	}))
 	defer srv.Close()
@@ -725,8 +730,7 @@ func TestGemini4VertexV1Beta1CombinedToolsSignaturesAndRelay(t *testing.T) {
 		t.Fatalf("unexpected Gemini 4 response (grounding+urlContext+text sig): blocks=%+v usage=%+v", res2.Blocks, res2.Usage)
 	}
 
-	// Canonical projection of parallel functionCalls must attach thoughtSignature ONLY to the first functionCall,
-	// while explicit cachedContent remains allowed on Gemini 2.5.
+	// Canonical replay drops unbound signatures and allows explicit cachedContent on Gemini 2.5.
 	_, err = p.Stream(context.Background(), provider.Request{
 		Model:             "gemini-2.5-pro",
 		CachedContentName: "projects/proj-1/locations/us-central1/cachedContents/cc_25",
@@ -743,8 +747,8 @@ func TestGemini4VertexV1Beta1CombinedToolsSignaturesAndRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(thirdBody, `"thoughtSignature":"SIG_PARALLEL"`); got != 1 {
-		t.Fatalf("parallel functionCalls must emit thoughtSignature only on first call, got %d in %s", got, thirdBody)
+	if got := strings.Count(thirdBody, `"thoughtSignature":"SIG_PARALLEL"`); got != 0 {
+		t.Fatalf("unbound parallel call signatures were replayed, got %d in %s", got, thirdBody)
 	}
 	if !strings.Contains(thirdBody, `"cachedContent":"projects/proj-1/locations/us-central1/cachedContents/cc_25"`) {
 		t.Fatalf("Gemini 2.5 should preserve explicit cachedContent: %s", thirdBody)

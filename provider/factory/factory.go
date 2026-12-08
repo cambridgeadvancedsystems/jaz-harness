@@ -41,12 +41,13 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			ProviderID:   kind,
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
 	case "codex_oauth", "codex":
 		mgr := cfg.CodexOAuth
-		if mgr == nil {
+		if mgr == nil && !cfg.RelayMode {
 			mgr = auth.NewCodexOAuthManager(auth.CodexOAuthConfig{
 				AuthPath: auth.DefaultCodexAuthPath(),
 			})
@@ -55,6 +56,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			ProviderID:   "codex_oauth",
 			BaseURL:      cfg.BaseURL,
 			CodexOAuth:   mgr,
+			RelayMode:    cfg.RelayMode,
+			APIKey:       cfg.APIKey,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -96,6 +99,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			ProviderID:   "grok",
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil

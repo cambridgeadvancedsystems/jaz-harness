@@ -26,59 +26,6 @@ func readAnthropicSSE(r io.Reader, onEvent func([]byte) error) error {
 	})
 }
 
-type anthropicUsagePayload struct {
-	InputTokens              int64 `json:"input_tokens"`
-	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	OutputTokens             int64 `json:"output_tokens"`
-	Iterations               []struct {
-		Type                     string `json:"type"`
-		InputTokens              int64  `json:"input_tokens"`
-		CacheCreationInputTokens int64  `json:"cache_creation_input_tokens"`
-		CacheReadInputTokens     int64  `json:"cache_read_input_tokens"`
-		OutputTokens             int64  `json:"output_tokens"`
-	} `json:"iterations"`
-}
-
-func applyAnthropicUsage(dst *schema.Usage, u *anthropicUsagePayload, isDelta bool) {
-	if u == nil {
-		return
-	}
-	if len(u.Iterations) > 0 {
-		var inTok, cacheWrite, cacheRead, outTok int64
-		for _, it := range u.Iterations {
-			inTok += it.InputTokens + it.CacheCreationInputTokens + it.CacheReadInputTokens
-			cacheWrite += it.CacheCreationInputTokens
-			cacheRead += it.CacheReadInputTokens
-			outTok += it.OutputTokens
-		}
-		dst.InputTokens = inTok
-		dst.CacheCreationTokens = cacheWrite
-		dst.CachedInputTokens = cacheRead
-		dst.OutputTokens = outTok
-		return
-	}
-	if !isDelta {
-		dst.InputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
-		dst.CacheCreationTokens = u.CacheCreationInputTokens
-		dst.CachedInputTokens = u.CacheReadInputTokens
-		dst.OutputTokens = u.OutputTokens
-		return
-	}
-	if u.OutputTokens > 0 {
-		dst.OutputTokens = u.OutputTokens
-	}
-	if u.InputTokens > 0 || u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 {
-		dst.InputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
-	}
-	if u.CacheReadInputTokens > 0 {
-		dst.CachedInputTokens = u.CacheReadInputTokens
-	}
-	if u.CacheCreationInputTokens > 0 {
-		dst.CacheCreationTokens = u.CacheCreationInputTokens
-	}
-}
-
 type blockAcc struct {
 	blockType      string
 	id             string
@@ -96,13 +43,15 @@ type blockAcc struct {
 }
 
 type anthropicStreamAcc struct {
-	providerID string
-	respID     string
-	model      string
-	stopReason string
-	usage      schema.Usage
-	blocks     map[int]*blockAcc
-	emit       provider.StreamCallback
+	callNamespace string
+	providerID    string
+	respID        string
+	model         string
+	stopReason    string
+	usage         anthropicUsage
+	done          bool
+	blocks        map[int]*blockAcc
+	emit          provider.StreamCallback
 }
 
 func newAnthropicStreamAcc(providerID, model string, emit provider.StreamCallback) *anthropicStreamAcc {
@@ -149,6 +98,7 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 		return nil
 	}
 
+	a.usage.apply(ev.Usage)
 	switch ev.Type {
 	case "message_start":
 		if ev.Message != nil {
@@ -156,8 +106,10 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 			if ev.Message.Model != "" {
 				a.model = ev.Message.Model
 			}
-			applyAnthropicUsage(&a.usage, ev.Message.Usage, false)
+			a.usage.apply(ev.Message.Usage)
 		}
+	case "message_stop":
+		a.done = true
 	case "content_block_start":
 		var cb struct {
 			Type      string          `json:"type"`
@@ -183,6 +135,9 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 		blockID := cb.ID
 		if blockID == "" {
 			blockID = cb.ToolUseID
+		}
+		if blockID == "" && cb.Type == "tool_use" {
+			blockID = provider.MissingCallID("toolu_", provider.ReplayScope(a.callNamespace, a.respID), ev.Index, ev.ContentBlock)
 		}
 		blk := &blockAcc{
 			blockType:    cb.Type,
@@ -280,7 +235,6 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 		if ev.Delta != nil && ev.Delta.StopReason != "" {
 			a.stopReason = ev.Delta.StopReason
 		}
-		applyAnthropicUsage(&a.usage, ev.Usage, true)
 	case "error":
 		if ev.Error != nil {
 			return fmt.Errorf("anthropic stream error (%s): %s", ev.Error.Type, ev.Error.Message)
@@ -415,16 +369,16 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		}
 	}
 
-	a.usage.TotalTokens = a.usage.InputTokens + a.usage.OutputTokens
 	if a.stopReason == "" {
 		a.stopReason = "incomplete"
 	}
 	return provider.Response{
-		ID:         a.respID,
-		Model:      a.model,
-		Blocks:     canonical,
-		Usage:      a.usage,
-		StopReason: a.stopReason,
+		ID:                 a.respID,
+		Model:              a.model,
+		Blocks:             canonical,
+		Usage:              a.usage.result(),
+		ContextInputTokens: a.usage.contextInputTokens(),
+		StopReason:         a.stopReason,
 		Native: &schema.NativeEnvelope{
 			Provider:   a.providerID,
 			WireFormat: WireFormat,

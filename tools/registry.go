@@ -145,6 +145,9 @@ func (r *Registry) RegisterRich(def schema.ToolDef, h RichHandler) {
 		def.InputSchema = json.RawMessage(`{"type":"object","properties":{}}`)
 	}
 	if def.ServerID != "" || def.PluginID != "" {
+		if existing, ok := r.entries[def.Name]; ok && existing.def.ServerID == "" && existing.def.PluginID == "" {
+			return
+		}
 		def.DeferLoading = true
 		def.AlwaysLoad = false
 	}
@@ -243,20 +246,27 @@ func (r *Registry) RegisterMCPServer(ctx context.Context, client *mcp.Client) (t
 //     `call_tool` and passes eager core plus deferred tools with `DeferLoading: true`
 //     so Anthropic attaches `tool_search_tool_bm25_20251119`.
 func (r *Registry) ActiveToolDefs(nativeDeferred bool) []schema.ToolDef {
+	return r.activeToolDefs(nativeDeferred, true)
+}
+
+// ManifestToolDefs keeps discovered external tools behind the gateway, even
+// when native deferred search is enabled for code-owned declarations.
+func (r *Registry) ManifestToolDefs(nativeDeferred bool) []schema.ToolDef {
+	return r.activeToolDefs(nativeDeferred, false)
+}
+
+func (r *Registry) activeToolDefs(nativeDeferred, includeExternal bool) []schema.ToolDef {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	var out []schema.ToolDef
 	for _, e := range r.entries {
+		isExternal := e.def.ServerID != "" || e.def.PluginID != ""
 		isGateway := e.def.Name == "search_tools" || e.def.Name == "call_tool"
-		if nativeDeferred {
-			if isGateway {
-				continue
-			}
-			out = append(out, e.def)
+		if (isExternal && !includeExternal) || (nativeDeferred && isGateway && includeExternal) {
 			continue
 		}
-		if e.def.DeferLoading && !e.def.AlwaysLoad {
+		if !nativeDeferred && e.def.DeferLoading && !e.def.AlwaysLoad {
 			continue
 		}
 		out = append(out, e.def)

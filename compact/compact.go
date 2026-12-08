@@ -186,6 +186,19 @@ func (e *Engine) Compact(
 	msgs []schema.Message,
 	tokensBefore int64,
 ) (schema.CompactionCheckpoint, bool, error) {
+	return e.CompactRequest(ctx, p, provider.CompactRequest{
+		Model: model, SystemPrompt: systemPrompt, Messages: msgs, CacheKey: threadID,
+	}, tokensBefore, nil)
+}
+
+// CompactRequest reports every measured remote or summary attempt, including
+// unsuccessful attempts before fallback or a declined checkpoint.
+func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore int64, observe func([]provider.RequestUsage, schema.Usage)) (schema.CompactionCheckpoint, bool, error) {
+	threadID, model, msgs := req.CacheKey, req.Model, req.Messages
+	systemPrompt := req.SystemPrompt
+	if req.Policy.Revision != "" {
+		systemPrompt = req.Policy.Instructions
+	}
 	if err := ctx.Err(); err != nil {
 		return schema.CompactionCheckpoint{}, false, err
 	}
@@ -197,13 +210,13 @@ func (e *Engine) Compact(
 	replacesUpTo := prefix[len(prefix)-1].Seq
 	modelSpec := schema.LookupModel(p.ID(), model)
 
+	req.Messages = prefix
 	if rc, ok := p.(provider.RemoteCompactor); ok {
-		res, err := rc.Compact(ctx, provider.CompactRequest{
-			Model:        model,
-			SystemPrompt: systemPrompt,
-			Messages:     prefix,
-			CacheKey:     threadID,
-		})
+		res, err := rc.Compact(ctx, req)
+		if observe != nil {
+			observe(res.Requests, res.Usage)
+		}
+		req.Diagnostics.Sequence++
 		if err := ctx.Err(); err != nil {
 			return schema.CompactionCheckpoint{}, false, err
 		}
@@ -227,6 +240,7 @@ func (e *Engine) Compact(
 				SummaryText:     summaryText,
 				OpaqueItem:      opaqueItem,
 				OpaqueItems:     res.OpaqueItems,
+				ReplayScope:     res.ReplayScope,
 				TokensBefore:    tokensBefore,
 				TokensAfter:     EstimateTokens(systemPrompt, msgs[splitIdx:]),
 			}
@@ -235,7 +249,7 @@ func (e *Engine) Compact(
 	}
 
 	maxSummaryTokens := e.resolveSummaryMaxTokens(modelSpec)
-	summary, err := e.generateSummary(ctx, p, threadID, model, systemPrompt, prefix, maxSummaryTokens)
+	summary, err := e.generateSummary(ctx, p, req, maxSummaryTokens, observe)
 	if err != nil {
 		return schema.CompactionCheckpoint{}, false, err
 	}
@@ -255,26 +269,32 @@ func (e *Engine) Compact(
 func (e *Engine) generateSummary(
 	ctx context.Context,
 	p provider.Provider,
-	threadID, model, systemPrompt string,
-	prefix []schema.Message,
+	req provider.CompactRequest,
 	maxTokens int,
+	observe func([]provider.RequestUsage, schema.Usage),
 ) (string, error) {
-	summaryMsgs := make([]schema.Message, 0, len(prefix)+1)
-	summaryMsgs = append(summaryMsgs, prefix...)
+	summaryMsgs := make([]schema.Message, 0, len(req.Messages)+3)
+	summaryMsgs = append(summaryMsgs, req.Messages...)
 	summaryMsgs = append(summaryMsgs, schema.Message{
 		Role:   schema.RoleUser,
 		Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: compactionPrompt}},
 	})
-
-	resp, err := p.Stream(ctx, provider.Request{
-		ThreadID:          threadID,
-		Model:             model,
-		SystemPrompt:      systemPrompt,
-		Messages:          summaryMsgs,
-		MaxOutputTokens:   maxTokens,
-		CacheKey:          threadID,
-		EnableNativeCache: true,
-	}, nil)
+	policy := req.Policy
+	if policy.Revision == "" {
+		policy.Instructions = req.SystemPrompt
+	}
+	policy.Revision += "/summary/v1"
+	summaryReq := provider.Request{
+		ThreadID: req.CacheKey, CacheKey: req.CacheKey, Model: req.Model,
+		Prefix:       &provider.PromptPrefix{Policy: policy},
+		SystemPrompt: policy.Instructions, Messages: summaryMsgs, MaxOutputTokens: maxTokens,
+		EnableNativeCache: true, AuthorizationScope: req.AuthorizationScope, Diagnostics: req.Diagnostics,
+	}
+	summaryReq.Diagnostics.Kind = "summary"
+	resp, err := p.Stream(ctx, summaryReq, nil)
+	if observe != nil {
+		observe(resp.Requests, resp.Usage)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -300,15 +320,13 @@ func (e *Engine) generateSummary(
 			Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: compactionContinuePrompt}},
 		},
 	)
-	contResp, err := p.Stream(ctx, provider.Request{
-		ThreadID:          threadID,
-		Model:             model,
-		SystemPrompt:      systemPrompt,
-		Messages:          contMsgs,
-		MaxOutputTokens:   maxTokens,
-		CacheKey:          threadID,
-		EnableNativeCache: true,
-	}, nil)
+	summaryReq.Messages = contMsgs
+	summaryReq.Diagnostics.Kind = "summary_continuation"
+	summaryReq.Diagnostics.Sequence++
+	contResp, err := p.Stream(ctx, summaryReq, nil)
+	if observe != nil {
+		observe(contResp.Requests, contResp.Usage)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -415,6 +433,16 @@ func ApplyCheckpoint(cp *schema.CompactionCheckpoint, allMsgs []schema.Message, 
 	}
 	var out []schema.Message
 	nativeItems := cp.NativeRawItems()
+	summaryText := strings.TrimSpace(cp.SummaryText)
+	if summaryText == "" {
+		var replaced []schema.Message
+		for _, m := range allMsgs {
+			if m.Seq <= cp.ReplacesUpToSeq {
+				replaced = append(replaced, m)
+			}
+		}
+		summaryText = BuildFallbackSummary(replaced)
+	}
 	if len(nativeItems) > 0 && cp.WireFormat == activeWireFormat {
 		role := schema.RoleDeveloper
 		if activeWireFormat == "anthropic_messages" {
@@ -422,31 +450,24 @@ func ApplyCheckpoint(cp *schema.CompactionCheckpoint, allMsgs []schema.Message, 
 		}
 		out = append(out, schema.Message{
 			Role: role,
+			Seq:  cp.ReplacesUpToSeq,
 			Blocks: []schema.ContentBlock{{
 				Type:           schema.BlockCompaction,
-				Text:           cp.SummaryText,
+				Text:           summaryText,
 				ProviderOpaque: nativeItems[0],
 			}},
 			Native: &schema.NativeEnvelope{
-				Provider:   cp.Provider,
-				WireFormat: cp.WireFormat,
-				RawItems:   nativeItems,
+				Provider:    cp.Provider,
+				ReplayScope: cp.ReplayScope,
+				WireFormat:  cp.WireFormat,
+				RawItems:    nativeItems,
 			},
 		})
 	} else {
-		summaryText := strings.TrimSpace(cp.SummaryText)
-		if summaryText == "" {
-			var replaced []schema.Message
-			for _, m := range allMsgs {
-				if m.Seq <= cp.ReplacesUpToSeq {
-					replaced = append(replaced, m)
-				}
-			}
-			summaryText = BuildFallbackSummary(replaced)
-		}
 		if summaryText != "" {
 			out = append(out, schema.Message{
 				Role: schema.RoleUser,
+				Seq:  cp.ReplacesUpToSeq,
 				Blocks: []schema.ContentBlock{{
 					Type: schema.BlockCompaction,
 					Text: summaryText,

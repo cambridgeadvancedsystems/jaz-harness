@@ -1,0 +1,285 @@
+package harness_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
+	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider/openai"
+	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/cambridgeadvancedsystems/jaz-harness/store"
+	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+)
+
+func TestTurnAccountsForTwoSuccessfulStepsAndFailedStream(t *testing.T) {
+	var attempt atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempt.Add(1)
+		switch n {
+		case 1, 2:
+			writeEvents(w, fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":2},"output":[{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call-%d"}]}}`, n))
+		default:
+			writeEvents(w,
+				`{"type":"response.created","response":{"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0}}}}`,
+				`{"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","arguments":"{}","call_id":"never-execute"}}`,
+				`{"type":"response.failed","response":{"usage":{"output_tokens":1},"error":{"message":"injected failure"}}}`)
+		}
+	}))
+	defer srv.Close()
+	var toolInvocations int
+	reg := tools.NewRegistry(nil, nil)
+	reg.Register(schema.ToolDef{Name: "lookup"}, func(context.Context, json.RawMessage) (string, error) {
+		toolInvocations++
+		return "committed results", nil
+	})
+	e, th := openAIHarness(t, store.NewMemoryStore(), srv, harness.Config{}, reg)
+	result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "start"})
+	if err == nil || result.Status != "failed" || result.Steps != 3 || len(result.Requests) != 3 || toolInvocations != 2 ||
+		result.Usage.InputTokens != 25 || result.Usage.OutputTokens != 5 {
+		t.Fatalf("failed turn usage or tool boundary: %+v, calls %d, error %v", result, toolInvocations, err)
+	}
+	failed := result.Requests[2]
+	if failed.Outcome != "stream_error" || failed.Usage.InputTokens != 5 ||
+		failed.Usage.OutputTokens != 1 || failed.Usage.Reported&schema.UsageCacheRead == 0 {
+		t.Fatalf("failed attempt lost its reported counters: %+v", failed)
+	}
+	for i, measured := range result.Requests {
+		if measured.Sequence != i+1 || measured.Attempt != 1 {
+			t.Fatalf("incorrect attribution: %+v", measured)
+		}
+	}
+	messages, err := e.Store().ListMessages(t.Context(), th.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 5 {
+		t.Fatalf("failed provider response mutated durable history: %+v", messages)
+	}
+	events, err := e.Store().ListEventsAfter(t.Context(), th.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range events {
+		if e.Type == schema.EventUsageUpdated {
+			count++
+		}
+	}
+	if count != 3 {
+		t.Fatalf("usage reconcile count = %d, want 3", count)
+	}
+}
+
+func TestCheckpointReadFailsClosedBeforeHistoryWriteOrProviderCall(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeEvents(w, responseDone)
+	}))
+	defer srv.Close()
+	st := &faultCheckpointStore{Store: store.NewMemoryStore(), readErr: errors.New("unavailable checkpoint")}
+	e, th := openAIHarness(t, st, srv, harness.Config{AutoCompact: true}, nil)
+	_, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "must not journal"})
+	if !errors.Is(err, st.readErr) {
+		t.Fatalf("turn accepted unreadable checkpoint: %v", err)
+	}
+	if _, did, err := e.CompactThread(t.Context(), th.ID); !errors.Is(err, st.readErr) || did {
+		t.Fatalf("manual compact accepted unreadable checkpoint: %v / %v", did, err)
+	}
+	messages, err := st.ListMessages(t.Context(), th.ID, 0)
+	if err != nil || len(messages) != 0 || calls.Load() != 0 {
+		t.Fatalf("failing checkpoint read advanced replay: %v / %v", messages, err)
+	}
+}
+
+func TestCompactionAttemptsMeasuredBeforeCommitAndFallback(t *testing.T) {
+	bodies := make(chan string, 4)
+	var summaries atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, _ := io.ReadAll(r.Body)
+		bodies <- string(wire)
+		if strings.HasSuffix(r.URL.Path, "/compact") {
+			w.Header().Set("x-should-retry", "false")
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		if summaries.Add(1) == 1 {
+			writeEvents(w, `{"type":"response.incomplete","response":{"usage":{"input_tokens":30,"output_tokens":3},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial summary"}]}]}}`)
+			return
+		}
+		writeEvents(w, `{"type":"response.completed","response":{"usage":{"input_tokens":35,"output_tokens":4},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"finished summary"}]}]}}`)
+	}))
+	defer srv.Close()
+	st := &faultCheckpointStore{Store: store.NewMemoryStore(), saveErr: errors.New("checkpoint storage failure")}
+	e, th := openAIHarness(t, st, srv, harness.Config{CompactionConfig: compact.Config{TailMessages: 1}}, nil)
+	for _, text := range []string{"first history", "second history", "uncompacted tail"} {
+		if _, err := st.AppendMessage(t.Context(), th.ID, schema.Message{Role: schema.RoleUser, Blocks: []schema.ContentBlock{modelText(text)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, did, attempts, err := e.CompactThreadMeasured(t.Context(), th.ID, "", provider.Diagnostics{Key: []byte("test-key")})
+	if !errors.Is(err, st.saveErr) || did || len(attempts) != 3 {
+		t.Fatalf("failed commit lost requests: %+v / %v / %v", attempts, did, err)
+	}
+	var kinds []string
+	for i, attempt := range attempts {
+		if attempt.Sequence != i+1 || attempt.Prefix.Policy.Digest == "" || len(attempt.Prefix.History) < 2 {
+			t.Fatalf("compaction request not measured: %+v", attempt)
+		}
+		kinds = append(kinds, attempt.Kind)
+	}
+	if !slices.Equal(kinds, []string{"remote_compaction", "summary", "summary_continuation"}) ||
+		attempts[0].Status != 501 || attempts[1].Usage.InputTokens != 30 || attempts[2].Usage.InputTokens != 35 {
+		t.Fatalf("bad compaction request accounting: %+v", attempts)
+	}
+	for range 3 {
+		if strings.Contains(<-bodies, "uncompacted tail") {
+			t.Fatal("compactor sent the durable tail to summarize")
+		}
+	}
+	if _, found, err := st.LatestCompaction(t.Context(), th.ID); err != nil || found {
+		t.Fatalf("checkpoint became visible without a commit: %v / %v", found, err)
+	}
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "after failure"}); err != nil {
+		t.Fatal(err)
+	}
+	if after := <-bodies; !stringsPresent([]byte(after), "first history", "second history", "uncompacted tail", "after failure") ||
+		strings.Contains(after, "finished summary") {
+		t.Fatalf("failed save changed the sampling prefix: %s", after)
+	}
+}
+
+func TestRevokedScopeCannotReenterReplayThroughCheckpoint(t *testing.T) {
+	requests := make(chan string, 5)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, _ := io.ReadAll(r.Body)
+		requests <- string(wire)
+		if strings.HasSuffix(r.URL.Path, "/compact") {
+			fmt.Fprint(w, `{"output":[{"type":"compaction","encrypted_content":"revoked-opaque"}],"usage":{"input_tokens":15,"output_tokens":2}}`)
+			return
+		}
+		writeEvents(w, responseDone)
+	}))
+	defer srv.Close()
+	e, th := openAIHarness(t, store.NewMemoryStore(), srv, harness.Config{CompactionConfig: compact.Config{TailMessages: 1}}, nil)
+	th.SystemPrompt = "revoked-legacy-instructions"
+	if err := e.Store().UpdateThread(t.Context(), th); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"revoked-first", "revoked-second"} {
+		_, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: value, AuthorizationScope: "grant-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-requests
+	}
+	if _, ok, attempts, err := e.CompactThreadMeasured(t.Context(), th.ID, "grant-a", provider.Diagnostics{}); err != nil || !ok ||
+		len(attempts) != 1 || attempts[0].Usage.InputTokens != 15 {
+		t.Fatalf("failed to save scoped native checkpoint: %v / %v / %+v", err, ok, attempts)
+	}
+	<-requests
+	for _, scope := range []string{"grant-b", "grant-a"} {
+		result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "authorized input", AuthorizationScope: scope})
+		if err != nil || len(result.Requests) != 1 {
+			t.Fatalf("fresh scoped turn: %+v / %v", result, err)
+		}
+		if wire := <-requests; strings.Contains(wire, "revoked-") || !strings.Contains(wire, "authorized input") {
+			t.Fatalf("replay crossed a revoked boundary: %s", wire)
+		}
+	}
+}
+
+func TestVertexInterruptedSyntheticTailSurvivesSteer(t *testing.T) {
+	wire := &vertexReplay{replies: []string{vertexChunk(signedReply, "STOP"), "", vertexChunk(signedReply, "STOP")}}
+	e := newVertexReplayEngine(store.NewMemoryStore(), wire, nil, harness.Config{})
+	th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	resume := &harness.TurnContinuation{Steps: 1}
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Resume: resume}); err == nil {
+		t.Fatal("expected interrupted synthetic continuation")
+	}
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Resume: resume, Prompt: "steer"}); err != nil {
+		t.Fatal(err)
+	}
+	assertVertexPrefix(t, wire.requests[1], wire.requests[2])
+	if !bytes.Contains(wire.requests[1][2], []byte("Please continue.")) || !bytes.Contains(wire.requests[2][3], []byte("steer")) {
+		t.Fatalf("missing durable synthetic tail or steer: %s", wire.requests[2])
+	}
+}
+
+type faultCheckpointStore struct {
+	store.Store
+	readErr, saveErr error
+}
+
+func (s *faultCheckpointStore) LatestCompaction(ctx context.Context, threadID string) (schema.CompactionCheckpoint, bool, error) {
+	if s.readErr != nil {
+		return schema.CompactionCheckpoint{}, false, s.readErr
+	}
+	return s.Store.LatestCompaction(ctx, threadID)
+}
+
+func (s *faultCheckpointStore) SaveCompaction(ctx context.Context, cp schema.CompactionCheckpoint) (schema.CompactionCheckpoint, error) {
+	if s.saveErr != nil {
+		return schema.CompactionCheckpoint{}, s.saveErr
+	}
+	return s.Store.SaveCompaction(ctx, cp)
+}
+
+func openAIHarness(t *testing.T, st store.Store, server *httptest.Server, cfg harness.Config, reg *tools.Registry) (*harness.Engine, schema.Thread) {
+	t.Helper()
+	ps := provider.NewRegistry()
+	ps.Register("openai", openai.New(openai.Config{BaseURL: server.URL, HTTPClient: server.Client()}))
+	e := harness.New(cfg, st, ps, reg, nil, nil)
+	th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, th
+}
+
+func TestVertexContinuationReplaysOneOrderedModelTurn(t *testing.T) {
+	wire := &vertexReplay{replies: []string{
+		"data: {\"continuationToken\":\"continuation-token\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"first \",\"thoughtSignature\":\"sig-a\"}]},\"finishReason\":\"CONTINUATION\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":3}}\n\n",
+		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"second\",\"thoughtSignature\":\"sig-b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":15,\"candidatesTokenCount\":2}}\n\n",
+		vertexChunk(signedReply, "STOP"),
+	}}
+	e := newVertexReplayEngine(store.NewMemoryStore(), wire, nil, harness.Config{})
+	th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "start"})
+	if err != nil || result.AssistantText != "first second" || result.Usage.InputTokens != 27 ||
+		len(result.Requests) != 2 || result.Requests[0].Kind != "generation" || result.Requests[1].Kind != "continuation" {
+		t.Fatalf("continuation = %+v / %v", result, err)
+	}
+	if !slices.EqualFunc(wire.requests[0], wire.requests[1], func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		t.Fatal("continuation changed the original history")
+	}
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "next"}); err != nil {
+		t.Fatal(err)
+	}
+	next := wire.requests[2]
+	if len(next) != 3 || !stringsPresent(next[1], "sig-a", "sig-b") ||
+		bytes.Index(next[1], []byte("sig-a")) >= bytes.Index(next[1], []byte("sig-b")) {
+		t.Fatalf("continued parts not replayed in one ordered model turn: %s", next)
+	}
+}

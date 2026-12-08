@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ type Config struct {
 	ProviderID   string
 	BaseURL      string
 	APIKey       string
+	RelayMode    bool
 	ExtraHeaders map[string]string
 	HTTPClient   *http.Client
 }
@@ -45,6 +47,7 @@ func New(cfg Config) *Client {
 		cfg.BaseURL = DefaultBaseURL
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.ExtraHeaders = maps.Clone(cfg.ExtraHeaders)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
@@ -71,6 +74,7 @@ func (c *Client) dialect() responses.Dialect {
 }
 
 func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
+	req = req.ResolvePrefix()
 	if strings.TrimSpace(req.Model) == "" {
 		return nil, errors.New("grok: model is required")
 	}
@@ -105,12 +109,25 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
-	body, err := c.buildRequestBody(req)
+func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
+	endpoint := c.cfg.BaseURL + "/responses"
+	credential := c.cfg.APIKey
+	if c.cfg.RelayMode && req.AuthorizationScope != "" {
+		credential = ""
+	}
+	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+	owner := provider.ReplayScope(credential, string(headers))
+	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
+	wireReq := req
+	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
+	body, err := c.buildRequestBody(wireReq)
 	if err != nil {
 		return provider.Response{}, err
 	}
-	endpoint := c.cfg.BaseURL + "/responses"
+	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, provider.WirePrefix{
+		Policy: "instructions", Tools: []string{"tools", "tool_choice"}, History: "input",
+	})
+	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 	convID := req.CacheKey
 	if convID == "" {
 		convID = req.ThreadID
@@ -132,7 +149,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		if convID != "" {
 			httpReq.Header.Set("x-grok-conv-id", convID)
 		}
-		return c.httpClient.Do(httpReq)
+		return provider.DoHTTP(c.httpClient, httpReq)
 	})
 	if err != nil {
 		return provider.Response{}, err
@@ -149,7 +166,13 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		}
 	}
 
-	return responses.ParseSSE(resp.Body, c.dialect(), req.Model, emit)
+	dialect := c.dialect()
+	dialect.CallNamespace = provider.CallNamespace(scope, body)
+	out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
+	if out.Native != nil {
+		out.Native.ReplayScope = scope
+	}
+	return out, err
 }
 
 func isGrokHostedCall(callID, name string) bool {

@@ -135,3 +135,27 @@ func splitNativeGeminiUser(parts []json.RawMessage, calls map[string]geminiCall)
 	}
 	return input, results
 }
+
+// The stored long-decode shards retain segment boundaries. GenerateContent
+// expects their ordered parts in one model turn on subsequent requests.
+func joinGeminiModelFragments(parts []geminiContent) []geminiContent {
+	if len(parts) < 2 {
+		return parts
+	}
+	merged := geminiContent{Role: "model"}
+	for _, part := range parts {
+		if part.Role != "model" || part.native == nil {
+			return parts
+		}
+		var raw struct {
+			Parts []json.RawMessage `json:"parts"`
+		}
+		if err := json.Unmarshal(part.native, &raw); err != nil {
+			return parts
+		}
+		for _, p := range raw.Parts {
+			merged.Parts = append(merged.Parts, p)
+		}
+	}
+	return []geminiContent{merged}
+}

@@ -38,13 +38,14 @@ func (m ModelSpec) AutoCompactThreshold() int64 {
 }
 
 func (m ModelSpec) EstimateCostUSD(u Usage) float64 {
-	uncached := u.InputTokens - u.CachedInputTokens
+	uncached := u.InputTokens - u.CachedInputTokens - u.CacheCreationTokens
 	if uncached < 0 {
 		uncached = 0
 	}
 	inCost := float64(uncached) * m.InputCostPerMillion
 	cacheCost := float64(u.CachedInputTokens) * m.CachedCostPerMillion
 	cacheWriteCost := float64(u.CacheCreationTokens) * m.InputCostPerMillion * 1.25
+	cacheWriteCost += float64(u.CacheCreation1hTokens) * m.InputCostPerMillion * 0.75
 	outCost := float64(u.OutputTokens) * m.OutputCostPerMillion
 	return (inCost + cacheCost + cacheWriteCost + outCost) / 1_000_000.0
 }
