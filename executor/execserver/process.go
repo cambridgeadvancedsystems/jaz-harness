@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -272,25 +273,25 @@ type processManager struct {
 	closed bool
 }
 
-func newProcessManager(fsSvc *fsService, cfg Config) *processManager {
-	if cfg.MaxOutputBytes <= 0 {
-		cfg.MaxOutputBytes = DefaultMaxOutputBytes
+func newProcessManager(fsSvc *fsService, maxOutputBytes, maxProcesses int, maxExecTimeout, killGrace time.Duration) *processManager {
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = DefaultMaxOutputBytes
 	}
-	if cfg.MaxProcesses <= 0 {
-		cfg.MaxProcesses = DefaultMaxProcesses
+	if maxProcesses <= 0 {
+		maxProcesses = DefaultMaxProcesses
 	}
-	if cfg.MaxExecTimeout <= 0 {
-		cfg.MaxExecTimeout = DefaultMaxExecTimeout
+	if maxExecTimeout <= 0 {
+		maxExecTimeout = DefaultMaxExecTimeout
 	}
-	if cfg.KillGracePeriod <= 0 {
-		cfg.KillGracePeriod = DefaultKillGracePeriod
+	if killGrace <= 0 {
+		killGrace = DefaultKillGracePeriod
 	}
 	return &processManager{
 		fs:             fsSvc,
-		maxOutputBytes: cfg.MaxOutputBytes,
-		maxProcesses:   cfg.MaxProcesses,
-		maxExecTimeout: cfg.MaxExecTimeout,
-		killGrace:      cfg.KillGracePeriod,
+		maxOutputBytes: maxOutputBytes,
+		maxProcesses:   maxProcesses,
+		maxExecTimeout: maxExecTimeout,
+		killGrace:      killGrace,
 		procs:          make(map[string]*managedProcess),
 		active:         make(map[string]struct{}),
 	}
@@ -331,26 +332,23 @@ func (m *processManager) buildCommand(command string, args []string, shell bool,
 	cmd.Dir = resolvedCwd
 	cmd.WaitDelay = 500 * time.Millisecond
 	configureProcessGroup(cmd)
-	cmd.Env = childEnv(cmd.Environ(), env)
+	cmd.Env = childEnv(cmd, env)
 	return cmd, nil
 }
 
-func childEnv(base []string, overrides map[string]string) []string {
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		name, _, _ := strings.Cut(entry, "=")
-		if !serverInternalEnv(name) {
-			out = append(out, entry)
-		}
-	}
+func childEnv(cmd *exec.Cmd, overrides map[string]string) []string {
+	env := cmd.Environ()
 	// os/exec uses the last value for duplicate environment keys.
 	for name, value := range overrides {
-		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) || serverInternalEnv(name) {
+		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) {
 			continue
 		}
-		out = append(out, name+"="+value)
+		env = append(env, name+"="+value)
 	}
-	return out
+	return slices.DeleteFunc(env, func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return serverInternalEnv(name)
+	})
 }
 
 func serverInternalEnv(name string) bool {

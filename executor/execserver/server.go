@@ -83,7 +83,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		auth:             auth,
 		fs:               fsSvc,
-		procs:            newProcessManager(fsSvc, cfg),
+		procs:            newProcessManager(fsSvc, cfg.MaxOutputBytes, cfg.MaxProcesses, cfg.MaxExecTimeout, cfg.KillGracePeriod),
 		maxWSMessage:     maxWS,
 		killOnDisconnect: killOnDisconnect,
 		upgrader: websocket.Upgrader{

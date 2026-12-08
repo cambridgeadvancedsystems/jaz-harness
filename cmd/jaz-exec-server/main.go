@@ -19,9 +19,9 @@ func main() {
 	listenAddr := flag.String("listen", envOr("JAZ_EXEC_LISTEN", ":8080"), "Listen address (host:port or ws://host:port)")
 	workspaceDir := flag.String("workspace", envOr("JAZ_EXEC_WORKSPACE", "."), "Default workspace directory")
 	restrictWorkspace := flag.Bool("restrict-workspace", envBool("JAZ_EXEC_RESTRICT_WORKSPACE"), "Confine filesystem and cwd operations to workspace directory")
-	tokenSHA256 := flag.String("token-sha256", consumeEnv("JAZ_EXEC_TOKEN_SHA256"), "Hex-encoded SHA-256 digest of the required bearer capability token")
-	tokenFile := flag.String("token-file", consumeEnv("JAZ_EXEC_TOKEN_FILE"), "Optional file containing the raw capability token")
-	token := flag.String("token", consumeEnv("JAZ_EXEC_TOKEN"), "Optional raw capability token (hashed with SHA-256 at startup)")
+	tokenSHA256 := tokenFlag(flag.CommandLine, "token-sha256", "JAZ_EXEC_TOKEN_SHA256", "Hex-encoded SHA-256 digest of the required bearer capability token")
+	tokenFile := tokenFlag(flag.CommandLine, "token-file", "JAZ_EXEC_TOKEN_FILE", "Optional file containing the raw capability token")
+	token := tokenFlag(flag.CommandLine, "token", "JAZ_EXEC_TOKEN", "Optional raw capability token (hashed with SHA-256 at startup)")
 	allowUnauth := flag.Bool("allow-unauthenticated", false, "Allow unauthenticated WebSocket connections (local dev only)")
 	maxReadBytes := flag.Int("max-read-bytes", execserver.DefaultMaxReadFileBytes, "Maximum bytes allowed per fs/readFile")
 	maxWriteBytes := flag.Int("max-write-bytes", execserver.DefaultMaxWriteFileBytes, "Maximum bytes allowed per fs/writeFile")
@@ -104,15 +104,19 @@ func normalizeListenAddr(raw string) string {
 	return trimmed
 }
 
-func consumeEnv(key string) string {
-	value, exists := os.LookupEnv(key)
-	if !exists {
-		return ""
+func tokenFlag(flags *flag.FlagSet, name, envKey, usage string) *string {
+	value, exists := os.LookupEnv(envKey)
+	if exists {
+		if err := os.Unsetenv(envKey); err != nil {
+			log.Fatalf("unset %s: %v", envKey, err)
+		}
 	}
-	if err := os.Unsetenv(key); err != nil {
-		log.Fatalf("unset %s: %v", key, err)
-	}
-	return value
+	// Keep environment-backed credentials out of the flag's printed defaults.
+	flags.Func(name, usage, func(arg string) error {
+		value = arg
+		return nil
+	})
+	return &value
 }
 
 func envOr(key, fallback string) string {
