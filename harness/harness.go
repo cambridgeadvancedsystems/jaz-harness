@@ -16,7 +16,7 @@ import (
 )
 
 type Config struct {
-	MaxStepsPerTurn             int
+	MaxStepsPerTurn             int // positive values opt in to a shared model-step budget
 	EnableNativeCache           bool
 	DefaultHostedTools          bool
 	EnableNativeImageGeneration bool // opt-in OpenAI/Azure Responses native hosted image_generation tool
@@ -43,6 +43,13 @@ type TurnRequest struct {
 	// SubagentWritablePaths authorizes scoped writes under these workspace-relative directories.
 	SubagentWritablePaths []string
 	Heartbeat             func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
+	// Resume uses the existing epoch and skips the turn-start event.
+	// A host can supply new input, or leave Prompt and Images empty to resume from durable history.
+	Resume            bool
+	StepsBeforeResume int // prior model steps in the same turn, for progress reporting
+	// ShouldYield lets a host rotate a worker lease after a complete provider/tool round.
+	// The host must resume with the same epoch. It cannot be combined with a step budget.
+	ShouldYield func() bool
 }
 
 type TurnResult struct {
@@ -53,6 +60,7 @@ type TurnResult struct {
 	Usage         schema.Usage
 	Steps         int
 	Compacted     bool
+	Yielded       bool
 	ErrorMessage  string
 }
 
@@ -106,9 +114,6 @@ func New(
 	skillCat *skills.Catalog,
 	pluginReg *skills.PluginRegistry,
 ) *Engine {
-	if cfg.MaxStepsPerTurn <= 0 {
-		cfg.MaxStepsPerTurn = 32
-	}
 	if st == nil {
 		st = store.NewMemoryStore()
 	}
@@ -188,7 +193,13 @@ func (e *Engine) CompactThread(ctx context.Context, threadID string) (schema.Com
 
 // RunTurn executes a complete multi-step agent turn synchronously on threadID.
 func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
-	budget := &turnBudget{}
+	if req.ShouldYield != nil && e.cfg.MaxStepsPerTurn > 0 {
+		return TurnResult{}, fmt.Errorf("turn cannot yield with a configured step budget")
+	}
+	budget := &turnBudget{
+		maxSteps: e.cfg.MaxStepsPerTurn,
+		children: make(chan struct{}, maxConcurrentSubagents),
+	}
 	budget.steps.Store(int64(e.cfg.MaxStepsPerTurn))
 	return e.runTurn(ctx, req, budget, false)
 }
@@ -236,18 +247,19 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		return TurnResult{}, fmt.Errorf("provider %q not registered", th.Provider)
 	}
 
-	th.TurnEpoch++
-	th.Status = "running"
-	if err := e.store.UpdateThread(ctx, th); err != nil {
-		return TurnResult{}, err
+	if !req.Resume {
+		th.TurnEpoch++
+		th.Status = "running"
+		if err := e.store.UpdateThread(ctx, th); err != nil {
+			return TurnResult{}, err
+		}
+		e.publishEvent(ctx, th.ID, th.TurnEpoch, schema.EventTurnStarted, map[string]any{
+			"provider": th.Provider,
+			"model":    th.Model,
+			"epoch":    th.TurnEpoch,
+		})
 	}
 	epoch := th.TurnEpoch
-
-	e.publishEvent(ctx, th.ID, epoch, schema.EventTurnStarted, map[string]any{
-		"provider": th.Provider,
-		"model":    th.Model,
-		"epoch":    epoch,
-	})
 
 	sysPrompt := e.assembleSystemPrompt(th)
 	modelSpec := schema.LookupModel(th.Provider, th.Model)
@@ -301,6 +313,18 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 	if err != nil {
 		return finishErr("failed", err)
 	}
+	if req.Resume {
+		for i := len(history) - 1; i >= 0; i-- {
+			msg := history[i]
+			if msg.TurnEpoch != epoch {
+				break
+			}
+			if msg.Usage != nil && msg.Usage.InputTokens > 0 {
+				lastInputTokens = msg.Usage.InputTokens
+				break
+			}
+		}
+	}
 
 	userBlocks := buildUserBlocks(req.Prompt, req.Images)
 	if len(userBlocks) > 0 {
@@ -332,12 +356,18 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 	}
 
-	nextStep := func() bool {
-		if runCtx.Err() != nil || steps >= e.cfg.MaxStepsPerTurn || !budget.acquireStep(reserve) {
-			return false
+	nextStep := func() error {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		if limit := e.cfg.MaxStepsPerTurn; limit > 0 && steps >= limit {
+			return exceededSteps(limit)
+		}
+		if !budget.acquireStep(reserve) {
+			return exceededSteps(budget.maxSteps)
 		}
 		steps++
-		return true
+		return nil
 	}
 	appendUserText := func(text string) error {
 		_, err := e.store.AppendMessage(runCtx, th.ID, schema.Message{
@@ -347,14 +377,39 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		})
 		return err
 	}
-	for nextStep() {
+	for {
+		if err := runCtx.Err(); err != nil {
+			return finishErr("interrupted", err)
+		}
+		if steps > 0 && req.ShouldYield != nil && req.ShouldYield() {
+			return TurnResult{
+				ThreadID:      th.ID,
+				TurnEpoch:     epoch,
+				AssistantText: assistantText.String(),
+				Usage:         totalUsage,
+				Steps:         steps,
+				Compacted:     compacted,
+				Yielded:       true,
+			}, nil
+		}
+		if err := nextStep(); err != nil {
+			if runCtx.Err() != nil {
+				return finishErr("interrupted", runCtx.Err())
+			}
+			return finishErr("failed", err)
+		}
 		heartbeat(fmt.Sprintf("step:%d", steps))
 
 		if steps > 1 {
-			history, err = e.store.ListMessages(runCtx, th.ID, 0)
+			var afterSeq int64
+			if len(history) > 0 {
+				afterSeq = history[len(history)-1].Seq
+			}
+			appended, err := e.store.ListMessages(runCtx, th.ID, afterSeq)
 			if err != nil {
 				return finishErr("failed", err)
 			}
+			history = append(history, appended...)
 		}
 		var latestCP *schema.CompactionCheckpoint
 		if cp, found, _ := e.store.LatestCompaction(runCtx, th.ID); found {
@@ -444,12 +499,12 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			})
 			return usage
 		}
-		resp, err := streamTurnStep(runCtx, p, provReq, emit, recordUsage, func() bool {
-			ok := nextStep()
-			if ok {
-				heartbeat("continuation")
+		resp, err := streamTurnStep(runCtx, p, provReq, emit, recordUsage, func() error {
+			if err := nextStep(); err != nil {
+				return err
 			}
-			return ok
+			heartbeat("continuation")
+			return nil
 		})
 		if runCtx.Err() != nil {
 			return finishErr("interrupted", runCtx.Err())
@@ -563,7 +618,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 		e.publishEvent(runCtx, th.ID, epoch, schema.EventTurnCompleted, map[string]any{
 			"status": "completed",
-			"steps":  steps,
+			"steps":  req.StepsBeforeResume + steps,
 		})
 		return TurnResult{
 			ThreadID:      th.ID,
@@ -576,8 +631,8 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}, nil
 	}
 
-	if runCtx.Err() != nil {
-		return finishErr("interrupted", runCtx.Err())
-	}
-	return finishErr("failed", fmt.Errorf("turn exceeded maximum step budget (%d)", e.cfg.MaxStepsPerTurn))
+}
+
+func exceededSteps(maxSteps int) error {
+	return fmt.Errorf("turn exceeded maximum step budget (%d)", maxSteps)
 }

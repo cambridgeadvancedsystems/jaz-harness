@@ -182,6 +182,19 @@ func (c *Client) Close() error {
 	return closeErr
 }
 
+// HasRunningProcesses reports whether closing this connection would terminate
+// a managed process. Callers deciding whether to close must quiesce new starts.
+func (c *Client) HasRunningProcesses() bool {
+	c.procMu.Lock()
+	defer c.procMu.Unlock()
+	for _, p := range c.procs {
+		if !p.closed && !p.exited {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) readLoop() {
 	defer close(c.done)
 	for {

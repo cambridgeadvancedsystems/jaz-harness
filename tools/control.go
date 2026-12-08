@@ -64,8 +64,8 @@ func (r *Registry) registerRunControl() {
 	}, updatePlan)
 	r.RegisterRich(schema.ToolDef{
 		Name:        SubagentTool,
-		Description: "Delegate a bounded task to a child with its own context. Provide relevant context in prompt. Workspace paths are relative. Read-only is the default; scoped edits require host authorization.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string","maxLength":8000},"path":{"type":"string"},"mode":{"type":"string","enum":["read_only","scoped_write"]},"max_steps":{"type":"integer","minimum":1,"maximum":4}},"required":["prompt"],"additionalProperties":false}`),
+		Description: "Delegate a task to a child with its own context. Provide relevant context in prompt. Workspace paths are relative. Read-only is the default; scoped edits require host authorization. Omit max_steps unless a step limit is needed.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string","maxLength":8000},"path":{"type":"string"},"mode":{"type":"string","enum":["read_only","scoped_write"]},"max_steps":{"type":"integer","minimum":1}},"required":["prompt"],"additionalProperties":false}`),
 		AlwaysLoad:  true,
 		Category:    "core",
 	}, invokeSubagent)
@@ -148,8 +148,8 @@ func invokeSubagent(ctx context.Context, raw json.RawMessage) (Result, error) {
 	if args.Mode != "read_only" && args.Mode != "scoped_write" {
 		return Result{}, errors.New("mode must be read_only or scoped_write")
 	}
-	if args.MaxSteps < 0 || args.MaxSteps > 4 {
-		return Result{}, errors.New("max_steps must be between 1 and 4")
+	if args.MaxSteps < 0 {
+		return Result{}, errors.New("max_steps must be positive when configured")
 	}
 	invoke := runControl(ctx).InvokeSubagent
 	if invoke == nil {

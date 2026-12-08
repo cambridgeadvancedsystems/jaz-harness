@@ -13,15 +13,15 @@ import (
 
 // streamTurnStep keeps the original request intact throughout a Gemini
 // continuation chain. Only the final logical response can start local tools.
-func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Request, emit provider.StreamCallback, onResponse func(schema.Usage) schema.Usage, nextStep func() bool) (provider.Response, error) {
+func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Request, emit provider.StreamCallback, onResponse func(schema.Usage) schema.Usage, nextStep func() error) (provider.Response, error) {
 	resp, err := p.Stream(ctx, req, emit)
 	if err != nil {
 		return provider.Response{}, err
 	}
 	resp.Usage = onResponse(resp.Usage)
 	for token := strings.TrimSpace(resp.ContinuationToken); token != ""; token = strings.TrimSpace(resp.ContinuationToken) {
-		if !nextStep() {
-			return provider.Response{}, fmt.Errorf("turn step budget exhausted while continuing provider output")
+		if err := nextStep(); err != nil {
+			return provider.Response{}, err
 		}
 		req.Metadata = map[string]string{"continuation_token": token}
 		next, err := p.Stream(ctx, req, emit)

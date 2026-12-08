@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
@@ -16,20 +15,21 @@ import (
 )
 
 const (
-	maxSubagentsPerTurn     = 4
-	maxSubagentSteps        = 4
-	maxSubagentOutputTokens = 2048
-	maxSubagentResultBytes  = 12 << 10
-	subagentTimeout         = 90 * time.Second
+	maxConcurrentSubagents = 4
+	maxSubagentResultBytes = 12 << 10
 )
 
 type turnBudget struct {
 	steps       atomic.Int64
-	children    atomic.Int64
+	maxSteps    int
+	children    chan struct{}
 	heartbeatMu sync.Mutex
 }
 
 func (b *turnBudget) acquireStep(reserve int64) bool {
+	if b.maxSteps <= 0 {
+		return true
+	}
 	for remaining := b.steps.Load(); remaining > reserve; remaining = b.steps.Load() {
 		if b.steps.CompareAndSwap(remaining, remaining-1) {
 			return true
@@ -58,26 +58,25 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	if writable && !canDelegateWrite(scope, parent.SubagentWritablePaths) {
 		return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q", scope)
 	}
-	if budget.steps.Load() <= 1 {
+	select {
+	case budget.children <- struct{}{}:
+		defer func() { <-budget.children }()
+	case <-ctx.Done():
+		return tools.Result{}, ctx.Err()
+	}
+	if budget.maxSteps > 0 && budget.steps.Load() <= 1 {
 		return tools.Result{}, fmt.Errorf("insufficient remaining turn steps for delegation")
 	}
-	if budget.children.Add(1) > maxSubagentsPerTurn {
-		return tools.Result{}, fmt.Errorf("turn exceeded its %d-subagent budget", maxSubagentsPerTurn)
-	}
-
-	runCtx, cancel := context.WithTimeout(ctx, subagentTimeout)
-	defer cancel()
-	steps := req.MaxSteps
-	if steps == 0 {
-		steps = maxSubagentSteps
-	}
 	cfg := Config{
-		MaxStepsPerTurn:   steps,
-		EnableNativeCache: e.cfg.EnableNativeCache,
-		BaseSystemPrompt:  e.cfg.BaseSystemPrompt + "\n\nComplete the delegated task and report findings or edits concisely. Workspace paths are relative to the delegated directory.",
+		MaxStepsPerTurn:        req.MaxSteps,
+		EnableNativeCache:      e.cfg.EnableNativeCache,
+		AutoCompact:            e.cfg.AutoCompact,
+		NativeServerCompaction: e.cfg.NativeServerCompaction,
+		CompactionConfig:       e.cfg.CompactionConfig,
+		BaseSystemPrompt:       e.cfg.BaseSystemPrompt + "\n\nComplete the delegated task and report findings or edits concisely. Workspace paths are relative to the delegated directory.",
 	}
 	child := New(cfg, store.NewMemoryStore(), e.providers, e.tools.ChildWorkspace(scope, writable), nil, nil)
-	childThread, err := child.CreateThread(runCtx, schema.Thread{
+	childThread, err := child.CreateThread(ctx, schema.Thread{
 		Provider:        th.Provider,
 		Model:           th.Model,
 		ReasoningEffort: th.ReasoningEffort,
@@ -86,14 +85,11 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	if err != nil {
 		return tools.Result{}, err
 	}
-	maxOut := maxSubagentOutputTokens
-	if modelLimit := schema.LookupModel(th.Provider, th.Model).MaxOutputTokens; modelLimit > 0 {
+	maxOut := parent.MaxOutputTokens
+	if modelLimit := schema.LookupModel(th.Provider, th.Model).MaxOutputTokens; maxOut > 0 && modelLimit > 0 {
 		maxOut = min(maxOut, modelLimit)
 	}
-	if parent.MaxOutputTokens > 0 {
-		maxOut = min(maxOut, parent.MaxOutputTokens)
-	}
-	res, runErr := child.runTurn(runCtx, TurnRequest{
+	res, runErr := child.runTurn(ctx, TurnRequest{
 		ThreadID:        childThread.ID,
 		Prompt:          req.Prompt,
 		MaxOutputTokens: maxOut,

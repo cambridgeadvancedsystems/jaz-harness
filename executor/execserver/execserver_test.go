@@ -431,6 +431,9 @@ func TestProcessStreamingStdinReadTerminateAndDisconnectCleanup(t *testing.T) {
 	if err != nil || !startRes.Running || startRes.ProcessID == "" {
 		t.Fatalf("ExecStart cat failed: err=%v res=%+v", err, startRes)
 	}
+	if !cli.HasRunningProcesses() {
+		t.Fatal("connection must stay open while cat is running")
+	}
 	if err := cli.ExecWriteStdinWithOptions(ctx, startRes.ProcessID, []byte("chunk-one\n"), false); err != nil {
 		t.Fatalf("write chunk-one: %v", err)
 	}
@@ -486,6 +489,9 @@ func TestProcessStreamingStdinReadTerminateAndDisconnectCleanup(t *testing.T) {
 	afterStdin, err := cli.ExecWriteStdin(ctx, readProc.ProcessID, "HELLO_WORLD\n")
 	if err != nil || afterStdin.Running || afterStdin.ExitCode != 0 || !strings.Contains(afterStdin.Stdout, "ECHO:HELLO_WORLD") {
 		t.Fatalf("ExecWriteStdin failed: err=%v res=%+v", err, afterStdin)
+	}
+	if cli.HasRunningProcesses() {
+		t.Fatal("finished processes must not block a connection rollover")
 	}
 
 	// 3. ExecTerminate kills process group including grandchild.
