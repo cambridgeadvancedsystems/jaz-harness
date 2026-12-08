@@ -186,6 +186,9 @@ func (e *Engine) Compact(
 	msgs []schema.Message,
 	tokensBefore int64,
 ) (schema.CompactionCheckpoint, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return schema.CompactionCheckpoint{}, false, err
+	}
 	splitIdx := e.SafeSplitIndex(msgs)
 	if splitIdx <= 0 {
 		return schema.CompactionCheckpoint{}, false, nil
@@ -201,6 +204,9 @@ func (e *Engine) Compact(
 			Messages:     prefix,
 			CacheKey:     threadID,
 		})
+		if err := ctx.Err(); err != nil {
+			return schema.CompactionCheckpoint{}, false, err
+		}
 		if err == nil && (len(res.OpaqueItem) > 0 || len(res.OpaqueItems) > 0 || res.SummaryText != "") {
 			summaryText := strings.TrimSpace(res.SummaryText)
 			if summaryText == "" {
@@ -225,9 +231,6 @@ func (e *Engine) Compact(
 				TokensAfter:     EstimateTokens(systemPrompt, msgs[splitIdx:]),
 			}
 			return cp, true, nil
-		}
-		if err != nil && !errors.Is(err, provider.ErrCompactionUnsupported) {
-			// Fall back to structured summary if remote compaction endpoint fails.
 		}
 	}
 
@@ -272,6 +275,9 @@ func (e *Engine) generateSummary(
 		CacheKey:          threadID,
 		EnableNativeCache: true,
 	}, nil)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err != nil {
 		return "", fmt.Errorf("compaction summary failed: %w", err)
 	}
@@ -303,6 +309,9 @@ func (e *Engine) generateSummary(
 		CacheKey:          threadID,
 		EnableNativeCache: true,
 	}, nil)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w: continuation failed: %v", ErrSummaryTruncated, err)
 	}

@@ -103,10 +103,9 @@ func (e *Engine) Steer(threadID, text string) error {
 	e.runsMu.Lock()
 	run, ok := e.runs[threadID]
 	e.runsMu.Unlock()
-	if !ok {
+	if !ok || !run.pushSteer(trimmed) {
 		return errors.New("no active turn running on thread")
 	}
-	run.pushSteer(trimmed)
 	return nil
 }
 

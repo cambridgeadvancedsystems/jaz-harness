@@ -64,6 +64,9 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	case <-ctx.Done():
 		return tools.Result{}, ctx.Err()
 	}
+	if err := ctx.Err(); err != nil {
+		return tools.Result{}, err
+	}
 	if budget.maxSteps > 0 && budget.steps.Load() <= 1 {
 		return tools.Result{}, fmt.Errorf("insufficient remaining turn steps for delegation")
 	}

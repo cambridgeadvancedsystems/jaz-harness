@@ -45,11 +45,17 @@ type TurnRequest struct {
 	Heartbeat             func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
 	// Resume uses the existing epoch and skips the turn-start event.
 	// A host can supply new input, or leave Prompt and Images empty to resume from durable history.
-	Resume            bool
-	StepsBeforeResume int // prior model steps in the same turn, for progress reporting
+	Resume *TurnContinuation
 	// ShouldYield lets a host rotate a worker lease after a complete provider/tool round.
 	// The host must resume with the same epoch. It cannot be combined with a step budget.
 	ShouldYield func() bool
+}
+
+// TurnContinuation carries model-loop counters that cannot be recovered
+// from history alone, such as the input-token reset after compaction.
+type TurnContinuation struct {
+	Steps           int
+	LastInputTokens int64
 }
 
 type TurnResult struct {
@@ -60,7 +66,7 @@ type TurnResult struct {
 	Usage         schema.Usage
 	Steps         int
 	Compacted     bool
-	Yielded       bool
+	Continuation  *TurnContinuation
 	ErrorMessage  string
 }
 
@@ -68,12 +74,27 @@ type activeRun struct {
 	cancel  context.CancelFunc
 	steerMu sync.Mutex
 	steers  []string
+	closed  bool
 }
 
-func (a *activeRun) pushSteer(text string) {
+func (a *activeRun) pushSteer(text string) bool {
 	a.steerMu.Lock()
+	defer a.steerMu.Unlock()
+	if a.closed {
+		return false
+	}
 	a.steers = append(a.steers, text)
-	a.steerMu.Unlock()
+	return true
+}
+
+func (a *activeRun) closeSteeringIfEmpty() bool {
+	a.steerMu.Lock()
+	defer a.steerMu.Unlock()
+	if len(a.steers) != 0 {
+		return false
+	}
+	a.closed = true
+	return true
 }
 
 func (a *activeRun) drainSteers() []string {
@@ -193,8 +214,8 @@ func (e *Engine) CompactThread(ctx context.Context, threadID string) (schema.Com
 
 // RunTurn executes a complete multi-step agent turn synchronously on threadID.
 func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
-	if req.ShouldYield != nil && e.cfg.MaxStepsPerTurn > 0 {
-		return TurnResult{}, fmt.Errorf("turn cannot yield with a configured step budget")
+	if e.cfg.MaxStepsPerTurn > 0 && (req.ShouldYield != nil || req.Resume != nil) {
+		return TurnResult{}, fmt.Errorf("turn cannot yield or resume with a configured step budget")
 	}
 	budget := &turnBudget{
 		maxSteps: e.cfg.MaxStepsPerTurn,
@@ -205,6 +226,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 }
 
 func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudget, child bool) (TurnResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TurnResult{Status: "interrupted", ErrorMessage: err.Error()}, err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	active := &activeRun{cancel: cancel}
 
@@ -247,7 +271,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		return TurnResult{}, fmt.Errorf("provider %q not registered", th.Provider)
 	}
 
-	if !req.Resume {
+	if req.Resume == nil {
 		th.TurnEpoch++
 		th.Status = "running"
 		if err := e.store.UpdateThread(ctx, th); err != nil {
@@ -277,14 +301,24 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		assistantText   strings.Builder
 		compacted       bool
 		steps           int
+		previousSteps   int
 	)
+	if req.Resume != nil {
+		lastInputTokens = req.Resume.LastInputTokens
+		previousSteps = req.Resume.Steps
+	}
 	heartbeat := func(detail string) {
 		if req.Heartbeat != nil {
 			req.Heartbeat(detail)
 		}
 	}
 
-	finishErr := func(status string, runErr error) (TurnResult, error) {
+	finishErr := func(runErr error) (TurnResult, error) {
+		status := "failed"
+		if err := runCtx.Err(); err != nil {
+			status = "interrupted"
+			runErr = err
+		}
 		th.Status = status
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -311,19 +345,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 
 	history, err := e.loadTurnHistory(runCtx, th.ID, epoch)
 	if err != nil {
-		return finishErr("failed", err)
-	}
-	if req.Resume {
-		for i := len(history) - 1; i >= 0; i-- {
-			msg := history[i]
-			if msg.TurnEpoch != epoch {
-				break
-			}
-			if msg.Usage != nil && msg.Usage.InputTokens > 0 {
-				lastInputTokens = msg.Usage.InputTokens
-				break
-			}
-		}
+		return finishErr(err)
 	}
 
 	userBlocks := buildUserBlocks(req.Prompt, req.Images)
@@ -334,7 +356,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			Blocks:    userBlocks,
 		})
 		if err != nil {
-			return finishErr("failed", err)
+			return finishErr(err)
 		}
 		history = append(history, msg)
 	}
@@ -378,10 +400,11 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		return err
 	}
 	for {
+		wantYield := steps > 0 && req.ShouldYield != nil && req.ShouldYield()
 		if err := runCtx.Err(); err != nil {
-			return finishErr("interrupted", err)
+			return finishErr(err)
 		}
-		if steps > 0 && req.ShouldYield != nil && req.ShouldYield() {
+		if wantYield && active.closeSteeringIfEmpty() {
 			return TurnResult{
 				ThreadID:      th.ID,
 				TurnEpoch:     epoch,
@@ -389,28 +412,32 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				Usage:         totalUsage,
 				Steps:         steps,
 				Compacted:     compacted,
-				Yielded:       true,
+				Continuation: &TurnContinuation{
+					Steps:           previousSteps + steps,
+					LastInputTokens: lastInputTokens,
+				},
 			}, nil
 		}
-		if err := nextStep(); err != nil {
-			if runCtx.Err() != nil {
-				return finishErr("interrupted", runCtx.Err())
+		if steps > 0 {
+			if steers := active.drainSteers(); len(steers) > 0 {
+				if err := appendUserText(strings.Join(steers, "\n")); err != nil {
+					return finishErr(err)
+				}
 			}
-			return finishErr("failed", err)
-		}
-		heartbeat(fmt.Sprintf("step:%d", steps))
-
-		if steps > 1 {
 			var afterSeq int64
 			if len(history) > 0 {
 				afterSeq = history[len(history)-1].Seq
 			}
 			appended, err := e.store.ListMessages(runCtx, th.ID, afterSeq)
 			if err != nil {
-				return finishErr("failed", err)
+				return finishErr(err)
 			}
 			history = append(history, appended...)
 		}
+		if err := nextStep(); err != nil {
+			return finishErr(err)
+		}
+		heartbeat(fmt.Sprintf("step:%d", steps))
 		var latestCP *schema.CompactionCheckpoint
 		if cp, found, _ := e.store.LatestCompaction(runCtx, th.ID); found {
 			latestCP = &cp
@@ -421,6 +448,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 
 		if e.cfg.AutoCompact && e.compactor.ShouldCompact(modelSpec, lastInputTokens, sysPrompt, visible) {
 			cp, did, cerr := e.compactor.Compact(runCtx, p, th.ID, th.Model, sysPrompt, visible, lastInputTokens)
+			if err := runCtx.Err(); err != nil {
+				return finishErr(err)
+			}
 			if cerr == nil && did {
 				saved, serr := e.store.SaveCompaction(runCtx, cp)
 				if serr == nil {
@@ -499,6 +529,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			})
 			return usage
 		}
+		if err := runCtx.Err(); err != nil {
+			return finishErr(err)
+		}
 		resp, err := streamTurnStep(runCtx, p, provReq, emit, recordUsage, func() error {
 			if err := nextStep(); err != nil {
 				return err
@@ -507,10 +540,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			return nil
 		})
 		if runCtx.Err() != nil {
-			return finishErr("interrupted", runCtx.Err())
+			return finishErr(runCtx.Err())
 		}
 		if err != nil {
-			return finishErr("failed", err)
+			return finishErr(err)
 		}
 		truncated := provider.IsTruncatedStopReason(resp.StopReason)
 		if truncated {
@@ -523,7 +556,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		// and cross-provider switches remain consistent.
 		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, epoch, p.WireFormat(), prevSeq, resp, visible)
 		if err != nil {
-			return finishErr("failed", err)
+			return finishErr(err)
 		}
 		if serverCompacted {
 			compacted = true
@@ -539,12 +572,12 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				Native:    savedNative,
 				Usage:     &usageCopy,
 			}); err != nil {
-				return finishErr("failed", err)
+				return finishErr(err)
 			}
 		}
 
 		if truncated {
-			return finishErr("failed", fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
+			return finishErr(fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
 		}
 
 		// Collect local tool calls (hosted tools were already executed server-side by the LLM provider).
@@ -576,15 +609,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			})
 			stopSaving()
 			if runCtx.Err() != nil {
-				return finishErr("interrupted", runCtx.Err())
+				return finishErr(runCtx.Err())
 			}
 			if err != nil {
-				return finishErr("failed", err)
-			}
-			if steers := active.drainSteers(); len(steers) > 0 {
-				if err := appendUserText(strings.Join(steers, "\n")); err != nil {
-					return finishErr("failed", err)
-				}
+				return finishErr(err)
 			}
 			continue
 		}
@@ -592,10 +620,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		switch strings.ToLower(strings.TrimSpace(resp.StopReason)) {
 		case "compaction":
 			if !serverCompacted {
-				return finishErr("failed", fmt.Errorf("provider paused for compaction without returning a checkpoint"))
+				return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
 			}
 			if err := appendUserText("Continue."); err != nil {
-				return finishErr("failed", err)
+				return finishErr(err)
 			}
 			heartbeat("compaction_resume")
 			continue
@@ -605,20 +633,17 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		// If the user steered just as the model finished text output, run one more step.
-		if steers := active.drainSteers(); len(steers) > 0 {
-			if err := appendUserText(strings.Join(steers, "\n")); err != nil {
-				return finishErr("failed", err)
-			}
+		if !active.closeSteeringIfEmpty() {
 			continue
 		}
 
 		th.Status = "idle"
 		if err := e.store.UpdateThread(runCtx, th); err != nil {
-			return finishErr("failed", err)
+			return finishErr(err)
 		}
 		e.publishEvent(runCtx, th.ID, epoch, schema.EventTurnCompleted, map[string]any{
 			"status": "completed",
-			"steps":  req.StepsBeforeResume + steps,
+			"steps":  previousSteps + steps,
 		})
 		return TurnResult{
 			ThreadID:      th.ID,
@@ -630,7 +655,6 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			Compacted:     compacted,
 		}, nil
 	}
-
 }
 
 func exceededSteps(maxSteps int) error {

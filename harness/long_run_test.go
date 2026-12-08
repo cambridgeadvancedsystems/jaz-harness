@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
 	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/cambridgeadvancedsystems/jaz-harness/store"
 	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
 )
 
@@ -64,11 +68,11 @@ func TestLongTurnStepBudgetIsOptIn(t *testing.T) {
 				}
 				return
 			case test.yieldAt > 0:
-				if err != nil || !got.Yielded || executed != test.yieldAt {
+				if err != nil || got.Continuation == nil || executed != test.yieldAt {
 					t.Fatalf("yielded: result=%+v executed=%d err=%v", got, executed, err)
 				}
 				epoch := got.TurnEpoch
-				got, err = e.RunTurn(ctx, harness.TurnRequest{ThreadID: th.ID, Resume: true})
+				got, err = e.RunTurn(ctx, harness.TurnRequest{ThreadID: th.ID, Resume: got.Continuation})
 				if got.TurnEpoch != epoch {
 					t.Fatalf("resume changed epoch from %d to %d", epoch, got.TurnEpoch)
 				}
@@ -94,6 +98,134 @@ func TestLongTurnStepBudgetIsOptIn(t *testing.T) {
 				t.Fatalf("got %d turn-start events, want one", starts)
 			}
 		})
+	}
+}
+
+func TestRenewalPreservesTheNativeCompactionReset(t *testing.T) {
+	p := &scriptedProvider{id: "openai", wireFormat: "openai_responses", responses: []provider.Response{
+		{Blocks: []schema.ContentBlock{modelTool("tool", "search_tools", `{"query":"read"}`)}},
+		{
+			Blocks: []schema.ContentBlock{{Type: schema.BlockCompaction, Text: "Durable summary"}},
+			Usage:  schema.Usage{InputTokens: 4000}, StopReason: "compaction",
+		},
+		{Blocks: []schema.ContentBlock{modelText("resumed")}},
+	}}
+	e, th := codingEngine(t, p, nil, 0)
+	first, err := e.RunTurn(t.Context(), harness.TurnRequest{
+		ThreadID: th.ID, Prompt: "Compact this turn",
+		ShouldYield: func() bool { return len(p.calls) == 2 },
+	})
+	if err != nil || first.Continuation == nil || first.Continuation.Steps != 2 || first.Continuation.LastInputTokens != 0 {
+		t.Fatalf("checkpoint did not carry the compaction reset: %+v, %v", first, err)
+	}
+	final, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Resume: first.Continuation})
+	if err != nil || final.AssistantText != "resumed" || len(p.calls) != 3 {
+		t.Fatalf("did not resume from the compaction boundary: %+v, %v", final, err)
+	}
+	last := p.calls[2].Messages
+	if len(last) < 2 || last[0].Blocks[0].Type != schema.BlockCompaction || last[1].Blocks[0].Text != "Continue." {
+		t.Fatalf("resumed without the persisted summary and continuation: %+v", last)
+	}
+}
+
+func TestSteerAcceptedAtYieldBoundaryReachesTheProvider(t *testing.T) {
+	p := &scriptedProvider{id: "openai", responses: []provider.Response{
+		{Blocks: []schema.ContentBlock{modelTool("tool", "search_tools", `{"query":"read"}`)}},
+		{Blocks: []schema.ContentBlock{modelText("done")}},
+	}}
+	e, th := codingEngine(t, p, nil, 0)
+	result, err := e.RunTurn(t.Context(), harness.TurnRequest{
+		ThreadID: th.ID, Prompt: "Start",
+		ShouldYield: func() bool {
+			if err := e.Steer(th.ID, "Keep working"); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		},
+	})
+	if err != nil || result.Status != "completed" {
+		t.Fatalf("accepted steer was not completed: %+v, %v", result, err)
+	}
+	messages := p.calls[1].Messages
+	if got := messages[len(messages)-1].Blocks[0].Text; got != "Keep working" {
+		t.Fatalf("provider got %q for the accepted steer", got)
+	}
+}
+
+type childCompactionProbe struct {
+	root                string
+	compacting          chan string
+	requestsAfterCancel atomic.Int32
+}
+
+func (*childCompactionProbe) ID() string         { return "openai" }
+func (*childCompactionProbe) WireFormat() string { return "openai_responses" }
+
+func (p *childCompactionProbe) Stream(ctx context.Context, req provider.Request, _ provider.StreamCallback) (provider.Response, error) {
+	if err := ctx.Err(); err != nil {
+		p.requestsAfterCancel.Add(1)
+		return provider.Response{}, err
+	}
+	if req.ThreadID == p.root {
+		var calls []schema.ContentBlock
+		for i := range 6 {
+			calls = append(calls, modelTool(fmt.Sprintf("child-%d", i), tools.SubagentTool, `{"prompt":"Inspect"}`))
+		}
+		return provider.Response{Blocks: calls}, nil
+	}
+	return provider.Response{Blocks: []schema.ContentBlock{modelTool("search", "search_tools", `{"query":"read"}`)}}, nil
+}
+
+func (p *childCompactionProbe) Compact(ctx context.Context, req provider.CompactRequest) (provider.CompactResponse, error) {
+	p.compacting <- req.CacheKey
+	<-ctx.Done()
+	return provider.CompactResponse{}, ctx.Err()
+}
+
+func TestCancelParentWhileChildrenCompact(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := &childCompactionProbe{compacting: make(chan string, 6)}
+	providers := provider.NewRegistry()
+	providers.Register(p.ID(), p)
+	e := harness.New(harness.Config{
+		AutoCompact: true, CompactionConfig: compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
+	}, store.NewMemoryStore(), providers, nil, nil, nil)
+	thread, err := e.CreateThread(ctx, schema.Thread{Provider: p.ID(), Model: "gpt-6.1-sol"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.root = thread.ID
+	type outcome struct {
+		result harness.TurnResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := e.RunTurn(ctx, harness.TurnRequest{ThreadID: thread.ID, Prompt: "Delegate"})
+		done <- outcome{result, err}
+	}()
+	for range 4 {
+		select {
+		case id := <-p.compacting:
+			if id == thread.ID {
+				t.Fatal("parent compacted before child work")
+			}
+		case <-ctx.Done():
+			t.Fatal("four child slots did not reach compaction")
+		}
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if got.result.Status != "interrupted" || !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("parent interruption = %+v, %v", got.result, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not release the child batch")
+	}
+	if len(p.compacting) != 0 || p.requestsAfterCancel.Load() != 0 {
+		t.Fatal("a queued child started or compaction made a fallback request after cancellation")
 	}
 }
 
