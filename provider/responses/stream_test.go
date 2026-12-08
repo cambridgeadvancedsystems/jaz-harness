@@ -35,6 +35,8 @@ data: {"type":"response.output_item.done","output_index":1,"item":{"type":"funct
 	tests := []struct{ name, terminal, wantText string }{
 		{"terminal", `{"type":"response.completed","response":{"usage":{"output_tokens":3},"output":[{"type":"function_call","id":"first","name":"a","arguments":"{}"},{"type":"function_call","id":"second","name":"b","arguments":"{}"},{"type":"message","id":"answer","content":[{"type":"output_text","text":"authoritative"}]}]}}`, "authoritative"},
 		{"indexed fallback", `{"type":"response.completed","response":{"usage":{"output_tokens":3}}}`, "stream draft"},
+		{"completed with empty output", `{"type":"response.completed","response":{"usage":{"output_tokens":3},"output":[]}}`, "stream draft"},
+		{"incomplete with empty output", `{"type":"response.incomplete","response":{"usage":{"output_tokens":3},"output":[]}}`, "stream draft"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

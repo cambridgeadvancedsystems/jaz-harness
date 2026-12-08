@@ -71,7 +71,9 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 		return tools.Result{}, fmt.Errorf("insufficient remaining turn steps for delegation")
 	}
 	policy := e.stablePolicy()
-	if parent.Policy != nil {
+	if parent.Resume != nil && parent.Resume.Prefix != nil {
+		policy = parent.Resume.Prefix.Policy
+	} else if parent.Policy != nil {
 		policy = *parent.Policy
 	}
 	policy.Revision += "/delegate/v1"

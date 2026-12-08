@@ -168,7 +168,7 @@ func historyScope(threadID, authorizationScope string) string {
 }
 
 func authorizedCheckpoint(cp *schema.CompactionCheckpoint, scope string, excluded int64) *schema.CompactionCheckpoint {
-	if cp == nil || cp.HistoryScope != scope || cp.ReplacesUpToSeq < excluded {
+	if cp == nil || cp.HistoryScope != scope || (excluded > 0 && cp.ReplacesUpToSeq <= excluded) {
 		return nil
 	}
 	return cp

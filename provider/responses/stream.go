@@ -184,7 +184,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		return result, errors.New(d.ProviderID + " stream ended before response.completed")
 	}
 
-	if rawItems == nil {
+	if len(rawItems) == 0 {
 		sort.SliceStable(indexedItems, func(i, j int) bool {
 			a, b := indexedItems[i].index, indexedItems[j].index
 			return a != nil && (b == nil || *a < *b)
