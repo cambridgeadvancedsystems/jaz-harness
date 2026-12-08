@@ -19,14 +19,15 @@ func main() {
 	listenAddr := flag.String("listen", envOr("JAZ_EXEC_LISTEN", ":8080"), "Listen address (host:port or ws://host:port)")
 	workspaceDir := flag.String("workspace", envOr("JAZ_EXEC_WORKSPACE", "."), "Default workspace directory")
 	restrictWorkspace := flag.Bool("restrict-workspace", envBool("JAZ_EXEC_RESTRICT_WORKSPACE"), "Confine filesystem and cwd operations to workspace directory")
-	tokenSHA256 := flag.String("token-sha256", os.Getenv("JAZ_EXEC_TOKEN_SHA256"), "Hex-encoded SHA-256 digest of the required bearer capability token")
-	tokenFile := flag.String("token-file", os.Getenv("JAZ_EXEC_TOKEN_FILE"), "Optional file containing the raw capability token")
-	token := flag.String("token", os.Getenv("JAZ_EXEC_TOKEN"), "Optional raw capability token (hashed with SHA-256 at startup)")
+	tokenSHA256 := flag.String("token-sha256", consumeEnv("JAZ_EXEC_TOKEN_SHA256"), "Hex-encoded SHA-256 digest of the required bearer capability token")
+	tokenFile := flag.String("token-file", consumeEnv("JAZ_EXEC_TOKEN_FILE"), "Optional file containing the raw capability token")
+	token := flag.String("token", consumeEnv("JAZ_EXEC_TOKEN"), "Optional raw capability token (hashed with SHA-256 at startup)")
 	allowUnauth := flag.Bool("allow-unauthenticated", false, "Allow unauthenticated WebSocket connections (local dev only)")
 	maxReadBytes := flag.Int("max-read-bytes", execserver.DefaultMaxReadFileBytes, "Maximum bytes allowed per fs/readFile")
 	maxWriteBytes := flag.Int("max-write-bytes", execserver.DefaultMaxWriteFileBytes, "Maximum bytes allowed per fs/writeFile")
 	maxOutputBytes := flag.Int("max-output-bytes", execserver.DefaultMaxOutputBytes, "Maximum captured bytes per stdout/stderr stream")
 	maxProcesses := flag.Int("max-processes", execserver.DefaultMaxProcesses, "Maximum concurrent/retained processes")
+	maxExecTimeout := flag.Duration("max-exec-timeout", execserver.DefaultMaxExecTimeout, "Maximum runtime for a synchronous process")
 	killOnDisconnect := flag.Bool("kill-on-disconnect", true, "Terminate session process groups when WebSocket disconnects")
 	flag.Parse()
 
@@ -50,6 +51,7 @@ func main() {
 		MaxWriteFileBytes:    *maxWriteBytes,
 		MaxOutputBytes:       *maxOutputBytes,
 		MaxProcesses:         *maxProcesses,
+		MaxExecTimeout:       *maxExecTimeout,
 		KillOnDisconnect:     &killFlag,
 	})
 	if err != nil {
@@ -100,6 +102,17 @@ func normalizeListenAddr(raw string) string {
 		return ":8080"
 	}
 	return trimmed
+}
+
+func consumeEnv(key string) string {
+	value, exists := os.LookupEnv(key)
+	if !exists {
+		return ""
+	}
+	if err := os.Unsetenv(key); err != nil {
+		log.Fatalf("unset %s: %v", key, err)
+	}
+	return value
 }
 
 func envOr(key, fallback string) string {

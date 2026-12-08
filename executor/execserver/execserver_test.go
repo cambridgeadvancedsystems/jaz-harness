@@ -403,6 +403,40 @@ func TestProcessExecTimeoutAndOrphanCleanup(t *testing.T) {
 	}
 }
 
+func TestProcessExecClampsTimeoutAndReleasesSlot(t *testing.T) {
+	wsDir := t.TempDir()
+	srv, _, wsURL := startTestServer(t, execserver.Config{
+		WorkspaceDir:         wsDir,
+		AllowUnauthenticated: true,
+		MaxExecTimeout:       200 * time.Millisecond,
+		MaxProcesses:         1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cli, err := execserver.Dial(ctx, wsURL, "", wsDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cli.Close()
+
+	res, err := cli.Exec(ctx, executor.ExecRequest{
+		Command:   "/bin/sleep",
+		Args:      []string{"30"},
+		TimeoutMS: 30_000,
+	})
+	if !errors.Is(err, execserver.ErrTimedOut) || res.ExitCode != -1 {
+		t.Fatalf("expected server timeout, got err=%v res=%+v", err, res)
+	}
+	if got := srv.ActiveProcesses(); got != 0 {
+		t.Fatalf("ActiveProcesses = %d, want 0 after timeout", got)
+	}
+	res, err = cli.Exec(ctx, executor.ExecRequest{Command: "/bin/echo", Args: []string{"ready"}})
+	if err != nil || res.ExitCode != 0 || res.Stdout != "ready\n" {
+		t.Fatalf("expected released process slot, got err=%v res=%+v", err, res)
+	}
+}
+
 func TestProcessStreamingStdinReadTerminateAndDisconnectCleanup(t *testing.T) {
 	const token = "proc-stream-token"
 	wsDir := t.TempDir()

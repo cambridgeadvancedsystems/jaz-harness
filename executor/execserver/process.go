@@ -256,10 +256,14 @@ func (w procStreamWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// DefaultMaxExecTimeout bounds the runtime of a synchronous process.
+const DefaultMaxExecTimeout = 30 * time.Minute
+
 type processManager struct {
 	fs             *fsService
 	maxOutputBytes int
 	maxProcesses   int
+	maxExecTimeout time.Duration
 	killGrace      time.Duration
 
 	mu     sync.Mutex
@@ -268,21 +272,25 @@ type processManager struct {
 	closed bool
 }
 
-func newProcessManager(fsSvc *fsService, maxOutputBytes, maxProcesses int, killGrace time.Duration) *processManager {
-	if maxOutputBytes <= 0 {
-		maxOutputBytes = DefaultMaxOutputBytes
+func newProcessManager(fsSvc *fsService, cfg Config) *processManager {
+	if cfg.MaxOutputBytes <= 0 {
+		cfg.MaxOutputBytes = DefaultMaxOutputBytes
 	}
-	if maxProcesses <= 0 {
-		maxProcesses = DefaultMaxProcesses
+	if cfg.MaxProcesses <= 0 {
+		cfg.MaxProcesses = DefaultMaxProcesses
 	}
-	if killGrace <= 0 {
-		killGrace = DefaultKillGracePeriod
+	if cfg.MaxExecTimeout <= 0 {
+		cfg.MaxExecTimeout = DefaultMaxExecTimeout
+	}
+	if cfg.KillGracePeriod <= 0 {
+		cfg.KillGracePeriod = DefaultKillGracePeriod
 	}
 	return &processManager{
 		fs:             fsSvc,
-		maxOutputBytes: maxOutputBytes,
-		maxProcesses:   maxProcesses,
-		killGrace:      killGrace,
+		maxOutputBytes: cfg.MaxOutputBytes,
+		maxProcesses:   cfg.MaxProcesses,
+		maxExecTimeout: cfg.MaxExecTimeout,
+		killGrace:      cfg.KillGracePeriod,
 		procs:          make(map[string]*managedProcess),
 		active:         make(map[string]struct{}),
 	}
@@ -322,38 +330,38 @@ func (m *processManager) buildCommand(command string, args []string, shell bool,
 	}
 	cmd.Dir = resolvedCwd
 	cmd.WaitDelay = 500 * time.Millisecond
-	if len(env) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), env)
-	}
 	configureProcessGroup(cmd)
+	cmd.Env = childEnv(cmd.Environ(), env)
 	return cmd, nil
 }
 
-func mergeEnv(base []string, overrides map[string]string) []string {
-	idx := make(map[string]int, len(base)+len(overrides))
+func childEnv(base []string, overrides map[string]string) []string {
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if !ok {
+		name, _, _ := strings.Cut(entry, "=")
+		if !serverInternalEnv(name) {
 			out = append(out, entry)
-			continue
 		}
-		idx[k] = len(out)
-		out = append(out, entry)
 	}
-	for k, v := range overrides {
-		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
+	// os/exec uses the last value for duplicate environment keys.
+	for name, value := range overrides {
+		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) || serverInternalEnv(name) {
 			continue
 		}
-		pair := k + "=" + v
-		if pos, exists := idx[k]; exists {
-			out[pos] = pair
-		} else {
-			idx[k] = len(out)
-			out = append(out, pair)
-		}
+		out = append(out, name+"="+value)
 	}
 	return out
+}
+
+func serverInternalEnv(name string) bool {
+	if runtime.GOOS == "windows" {
+		name = strings.ToUpper(name)
+	}
+	switch name {
+	case "JAZ_HARNESS_TOKEN", "JAZ_GIT_RUNTIME_DIR", "JAZ_MAX_FILE_SIZE_BYTES", "JAZ_SANDBOX_PROXY_PORT":
+		return true
+	}
+	return strings.HasPrefix(name, "JAZ_EXEC_") || strings.HasPrefix(name, "JAZ_STAGE_")
 }
 
 func (m *processManager) registerAndStart(proc *managedProcess) *rpcErrorBody {
@@ -427,17 +435,24 @@ func extractExitCode(waitErr error) (int, string) {
 	return -1, waitErr.Error()
 }
 
+func (m *processManager) execTimeout(timeoutMS int64) time.Duration {
+	if timeoutMS <= 0 {
+		return min(DefaultExecTimeout, m.maxExecTimeout)
+	}
+	// Compare milliseconds before converting to avoid overflowing time.Duration.
+	if timeoutMS > m.maxExecTimeout.Milliseconds() {
+		return m.maxExecTimeout
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
+}
+
 func (m *processManager) execSync(ctx context.Context, sessionID string, params processExecParams) (processExecResult, *rpcErrorBody) {
 	cmd, errBody := m.buildCommand(params.Command, params.Args, params.Shell, params.Cwd, params.Env)
 	if errBody != nil {
 		return processExecResult{}, errBody
 	}
 
-	timeout := DefaultExecTimeout
-	if params.TimeoutMS > 0 {
-		timeout = time.Duration(params.TimeoutMS) * time.Millisecond
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	runCtx, cancel := context.WithTimeout(ctx, m.execTimeout(params.TimeoutMS))
 	defer cancel()
 
 	stdoutCap := executor.NewCappedBuffer(m.maxOutputBytes)

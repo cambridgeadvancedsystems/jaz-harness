@@ -32,6 +32,7 @@ type Config struct {
 	MaxWriteFileBytes    int
 	MaxOutputBytes       int
 	MaxProcesses         int
+	MaxExecTimeout       time.Duration // Nonpositive values use DefaultMaxExecTimeout.
 	KillGracePeriod      time.Duration
 	KillOnDisconnect     *bool
 	CheckOrigin          func(*http.Request) bool
@@ -82,7 +83,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		auth:             auth,
 		fs:               fsSvc,
-		procs:            newProcessManager(fsSvc, cfg.MaxOutputBytes, cfg.MaxProcesses, cfg.KillGracePeriod),
+		procs:            newProcessManager(fsSvc, cfg),
 		maxWSMessage:     maxWS,
 		killOnDisconnect: killOnDisconnect,
 		upgrader: websocket.Upgrader{
