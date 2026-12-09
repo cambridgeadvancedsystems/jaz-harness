@@ -180,10 +180,10 @@ func TestRelayOwnerPreservesNativeReplayAcrossRotatingTokensAndIsolatesOwners(t 
 			t.Fatal(err)
 		}
 
-		// Bedrock Anthropic uses X-Jaz-LLM-Token in ExtraHeaders: verify same owner replays
-		// signed thinking across rotating tokens while a different owner strips it.
+		// Bedrock Anthropic uses X-Jaz-LLM-Token in ExtraHeaders and BedrockAPIVersion in route hashing:
+		// verify same owner replays signed thinking across rotating tokens while a different owner strips it.
 		bedOwner, _ := provider.RelayOwnerScope(true, "org:o1:profile:bed", map[string]string{"X-Jaz-LLM-Token": "bed-jwt-1"}, "")
-		bedRoute := provider.ReplayScope(srv.URL+"/model/claude-sonnet-4-6/invoke-with-response-stream", string(anthropic.ModeBedrock), anthropic.DefaultAPIVersion)
+		bedRoute := provider.ReplayScope(srv.URL+"/model/claude-sonnet-4-6/invoke-with-response-stream", string(anthropic.ModeBedrock), anthropic.BedrockAPIVersion)
 		bedScope := req.ReplayScope("bedrock_anthropic", anthropic.WireFormat, bedRoute, bedOwner)
 		bedReq := provider.Request{
 			ThreadID: "thr_anth",
@@ -221,17 +221,22 @@ func TestRelayOwnerPreservesNativeReplayAcrossRotatingTokensAndIsolatesOwners(t 
 			Provider: "bedrock_anthropic", BaseURL: srv.URL, RelayMode: true, RelayOwner: "org:o2:profile:bed",
 			ExtraHeaders: map[string]string{"X-Jaz-LLM-Token": "bed-jwt-3"}, HTTPClient: srv.Client(),
 		})
-		_, _ = b1.Stream(t.Context(), bedReq, nil)
-		_, _ = b2.Stream(t.Context(), bedReq, nil)
-		_, _ = b3.Stream(t.Context(), bedReq, nil)
+		for idx, bc := range []provider.Provider{b1, b2, b3} {
+			if _, err := bc.Stream(t.Context(), bedReq, nil); err == nil {
+				t.Fatalf("expected mock HTTP 400 error for bedrock client %d", idx+1)
+			}
+		}
 		srv.Close()
-
-		<-bodies // direct turn 1
-		directSame := <-bodies
-		directDiff := <-bodies
-		bedBody1 := <-bodies
-		bedBody2 := <-bodies
-		bedBody3 := <-bodies
+		close(bodies)
+		var gotBodies []string
+		for b := range bodies {
+			gotBodies = append(gotBodies, b)
+		}
+		if len(gotBodies) != 6 {
+			t.Fatalf("expected 6 captured Anthropic/Bedrock requests, got %d", len(gotBodies))
+		}
+		directSame, directDiff := gotBodies[1], gotBodies[2]
+		bedBody1, bedBody2, bedBody3 := gotBodies[3], gotBodies[4], gotBodies[5]
 		if !strings.Contains(directSame, "ANTH_SIG_1") {
 			t.Fatalf("same RelayOwner dropped Anthropic thinking signature: %s", directSame)
 		}
@@ -246,7 +251,7 @@ func TestRelayOwnerPreservesNativeReplayAcrossRotatingTokensAndIsolatesOwners(t 
 		}
 	})
 
-	t.Run("openai_grok_and_openaicompat", func(t *testing.T) {
+	t.Run("openai_codex_relay_grok_and_openaicompat", func(t *testing.T) {
 		for _, tc := range []struct {
 			kind   string
 			model  string
@@ -254,6 +259,7 @@ func TestRelayOwnerPreservesNativeReplayAcrossRotatingTokensAndIsolatesOwners(t 
 			compat bool
 		}{
 			{"openai", "gpt-5.4", false, false},
+			{"codex_oauth", "gpt-5.4", false, false},
 			{"grok", "grok-4", false, false},
 			{"openrouter", "openai/gpt-4o", false, true},
 			{"bedrock_openai", "openai.gpt-oss-120b-1:0", true, true},

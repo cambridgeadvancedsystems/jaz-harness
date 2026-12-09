@@ -143,11 +143,15 @@ func (c *Client) credentials(ctx context.Context) (auth.CodexCredentials, error)
 }
 
 func (c *Client) owner(creds auth.CodexCredentials, scope string) string {
+	if c.isCodexOAuth() {
+		if creds.AccountID != "" || creds.Subject != "" {
+			return provider.ReplayScope(creds.AccountID, creds.Subject)
+		}
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		return provider.ReplayScope(creds.AccessToken, string(headers))
+	}
 	if owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders); ok {
 		return owner
-	}
-	if c.isCodexOAuth() && (creds.AccountID != "" || creds.Subject != "") {
-		return provider.ReplayScope(creds.AccountID, creds.Subject)
 	}
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
 	credential := creds.AccessToken
