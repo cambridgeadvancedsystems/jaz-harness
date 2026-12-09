@@ -61,7 +61,6 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 	next.Usage.Add(prior.Usage)
 	next.ContextInputTokens = prior.ContextInputTokens
 	next.HasToolActivity = prior.HasToolActivity || next.HasToolActivity
-	next.CompactionComplete = prior.CompactionComplete || next.CompactionComplete
 	switch {
 	case next.Native == nil:
 		next.Native = prior.Native
@@ -77,11 +76,11 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 }
 
 func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, journal *turnJournal, prevSeq int64, resp provider.Response, visibleBefore []schema.Message) ([]schema.ContentBlock, *schema.NativeEnvelope, bool, error) {
-	// The latest checkpoint covers everything before it, including items
-	// produced earlier in the same provider response.
+	// Select the newest valid compaction block. Declined (content: null) or
+	// empty compaction blocks are skipped and never replace live history.
 	for i := len(resp.Blocks) - 1; i >= 0; i-- {
 		block := resp.Blocks[i]
-		if block.Type != schema.BlockCompaction {
+		if block.Type != schema.BlockCompaction || !isCommittableCompactionBlock(block) {
 			continue
 		}
 		checkpoint := schema.CompactionCheckpoint{
@@ -101,9 +100,74 @@ func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, 
 		e.publishEvent(ctx, th.ID, th.TurnEpoch, schema.EventCompacted, map[string]any{
 			"compaction_id": saved.ID, "replaces_up_to_seq": saved.ReplacesUpToSeq, "provider_native": true,
 		})
-		return resp.Blocks[i+1:], postCompactionNative(resp.Native, block.ProviderOpaque), true, nil
+		return stripInvalidCompactionBlocks(resp.Blocks[i+1:]), stripInvalidCompactionNative(postCompactionNative(resp.Native, block.ProviderOpaque)), true, nil
 	}
-	return resp.Blocks, resp.Native, false, nil
+	return stripInvalidCompactionBlocks(resp.Blocks), stripInvalidCompactionNative(resp.Native), false, nil
+}
+
+func isCommittableCompactionBlock(b schema.ContentBlock) bool {
+	if b.Type != schema.BlockCompaction {
+		return false
+	}
+	if len(b.ProviderOpaque) == 0 {
+		return strings.TrimSpace(b.Text) != ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(b.ProviderOpaque, &obj); err != nil || obj == nil {
+		return strings.TrimSpace(b.Text) != ""
+	}
+	if typ, _ := obj["type"].(string); typ == "compaction" {
+		if enc, hasEnc := obj["encrypted_content"]; hasEnc {
+			s, _ := enc.(string)
+			return strings.TrimSpace(s) != ""
+		}
+		if content, hasContent := obj["content"]; hasContent {
+			s, ok := content.(string)
+			return ok && strings.TrimSpace(s) != ""
+		}
+		return strings.TrimSpace(b.Text) != ""
+	}
+	return strings.TrimSpace(b.Text) != ""
+}
+
+func stripInvalidCompactionBlocks(blocks []schema.ContentBlock) []schema.ContentBlock {
+	var out []schema.ContentBlock
+	for _, b := range blocks {
+		if b.Type == schema.BlockCompaction && !isCommittableCompactionBlock(b) {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func stripInvalidCompactionNative(native *schema.NativeEnvelope) *schema.NativeEnvelope {
+	if native == nil || len(native.RawItems) == 0 {
+		return native
+	}
+	filtered := make([]json.RawMessage, 0, len(native.RawItems))
+	changed := false
+	for _, raw := range native.RawItems {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			if typ, _ := obj["type"].(string); typ == "compaction" {
+				if !isCommittableCompactionBlock(schema.ContentBlock{Type: schema.BlockCompaction, ProviderOpaque: raw}) {
+					changed = true
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, raw)
+	}
+	if !changed {
+		return native
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	cp := *native
+	cp.RawItems = filtered
+	return &cp
 }
 
 func postCompactionNative(native *schema.NativeEnvelope, marker json.RawMessage) *schema.NativeEnvelope {

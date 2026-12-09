@@ -150,19 +150,41 @@ func (j *turnJournal) priorSampledThrough() int64 {
 }
 
 // epochTruncationState recovers the durable per-epoch truncation continuation
-// count and whether a truncation resume control message is currently pending
-// at the tail of visible history (surviving lease yields and crash recovery).
+// count and whether any truncation resume control message in the current epoch
+// has not yet been sampled by a subsequent assistant response (surviving lease
+// yields, crash recovery, and queued steers/user inputs appended after the
+// truncation_resume marker).
 func (j *turnJournal) epochTruncationState() (count int, pendingResume bool) {
+	var lastMarkerSeq int64
+	var lastAssistantSampledSeq int64
 	for _, msg := range j.messages {
-		if msg.TurnEpoch == j.epoch && msg.TurnControl && msg.TurnControlKind == "truncation_resume" {
+		if msg.TurnEpoch != j.epoch {
+			continue
+		}
+		if msg.TurnControl && msg.TurnControlKind == "truncation_resume" {
 			count++
+			if msg.Seq > lastMarkerSeq {
+				lastMarkerSeq = msg.Seq
+			}
+		}
+		if msg.Role == schema.RoleAssistant {
+			if msg.SampledThroughSeq > lastAssistantSampledSeq {
+				lastAssistantSampledSeq = msg.SampledThroughSeq
+			}
+			// Handle synthetic/legacy assistant messages without SampledThroughSeq.
+			if msg.Seq > lastAssistantSampledSeq && lastMarkerSeq > 0 && msg.Seq > lastMarkerSeq {
+				lastAssistantSampledSeq = msg.Seq
+			}
 		}
 	}
-	visible := j.visible()
-	if n := len(visible); n > 0 {
-		last := visible[n-1]
-		if last.TurnEpoch == j.epoch && last.TurnControl && last.TurnControlKind == "truncation_resume" {
-			pendingResume = true
+	if lastMarkerSeq > 0 && lastMarkerSeq > lastAssistantSampledSeq {
+		// Ensure the marker is still inside the active visible window (not already
+		// replaced by a committed compaction checkpoint).
+		for _, msg := range j.visible() {
+			if msg.Seq == lastMarkerSeq {
+				pendingResume = true
+				break
+			}
 		}
 	}
 	return count, pendingResume

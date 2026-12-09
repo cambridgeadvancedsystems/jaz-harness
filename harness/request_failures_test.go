@@ -558,6 +558,88 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		if cp, found, err := e3.Store().LatestCompaction(t.Context(), th3.ID); err != nil || !found || cp.SummaryText != "Valid summary." {
 			t.Fatalf("completed compaction checkpoint missing: %+v found=%v err=%v", cp, found, err)
 		}
+
+		// Valid compaction followed by an incomplete second compaction on max_tokens commits ONLY the valid earlier block.
+		e4, th4, res4, err4 := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m5\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Valid first.\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Mid \"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Half second\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":10}}\n\n",
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m6\",\"usage\":{\"input_tokens\":20}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"done.\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+		})
+		if err4 != nil || !res4.Compacted || res4.AssistantText != "Mid done." {
+			t.Fatalf("valid-then-incomplete compaction = %+v, %v", res4, err4)
+		}
+		if cp, found, err := e4.Store().LatestCompaction(t.Context(), th4.ID); err != nil || !found || cp.SummaryText != "Valid first." {
+			t.Fatalf("valid-then-incomplete committed wrong checkpoint: %+v found=%v err=%v", cp, found, err)
+		}
+
+		// Valid compaction followed by a null compaction on end_turn commits ONLY the valid earlier block.
+		e5, th5, res5, err5 := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m7\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Valid before null.\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Kept text.\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+		})
+		if err5 != nil || !res5.Compacted || res5.AssistantText != "Kept text." {
+			t.Fatalf("valid-then-null compaction = %+v, %v", res5, err5)
+		}
+		if cp, found, err := e5.Store().LatestCompaction(t.Context(), th5.ID); err != nil || !found || cp.SummaryText != "Valid before null." {
+			t.Fatalf("valid-then-null committed wrong checkpoint: %+v found=%v err=%v", cp, found, err)
+		}
+
+		// Lone content:null with stop_reason:compaction retains original history and resumes cleanly with compaction disabled.
+		reqBodies := make(chan string, 2)
+		var callCount atomic.Int32
+		srvNullPause := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			reqBodies <- string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if callCount.Add(1) == 1 {
+				fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m8\",\"usage\":{\"input_tokens\":50}}}\n\n"+
+					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n"+
+					"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+					"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":2}}\n\n")
+				return
+			}
+			fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m9\",\"usage\":{\"input_tokens\":50}}}\n\n"+
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Resumed with original history.\"}}\n\n"+
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+		}))
+		defer srvNullPause.Close()
+		psNP := provider.NewRegistry()
+		psNP.Register("anthropic", anthropic.New(anthropic.Config{BaseURL: srvNullPause.URL, APIKey: "k", HTTPClient: srvNullPause.Client()}))
+		eNP := harness.New(harness.Config{NativeServerCompaction: true}, store.NewMemoryStore(), psNP, nil, nil, nil)
+		thNP, err := eNP.CreateThread(t.Context(), schema.Thread{Provider: "anthropic", Model: "claude-sonnet-4-6"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resNP, errNP := eNP.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thNP.ID, Prompt: "keep original history"})
+		srvNullPause.Close()
+		if errNP != nil || resNP.Status != "completed" || resNP.Compacted || resNP.AssistantText != "Resumed with original history." {
+			t.Fatalf("null-only compaction pause = %+v, %v", resNP, errNP)
+		}
+		if _, found, err := eNP.Store().LatestCompaction(t.Context(), thNP.ID); err != nil || found {
+			t.Fatalf("null-only compaction pause must not commit checkpoint: found=%v err=%v", found, err)
+		}
+		<-reqBodies // first request
+		secondReq := <-reqBodies
+		if !strings.Contains(secondReq, "keep original history") || strings.Contains(secondReq, "context_management") {
+			t.Fatalf("null-only compaction resume did not retain original history with compaction disabled: %s", secondReq)
+		}
 	})
 
 	t.Run("gemini_interactions_stream_only_tool_call_omitted_from_terminal_steps_fails_closed", func(t *testing.T) {
@@ -635,6 +717,43 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		})
 		if err3 == nil || res3.Status != "failed" || len(p.calls) != 3 {
 			t.Fatalf("durable epoch truncation cap did not hold across Steps-only fallback: res=%+v err=%v calls=%d", res3, err3, len(p.calls))
+		}
+
+		// Queued steer appended on Resume must NOT mask an unsampled truncation_resume marker before AutoCompact(TailMessages=1).
+		pSteer := &scriptedProvider{id: "openai", wireFormat: "openai_responses", responses: []provider.Response{
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("Steer partial ")}, Usage: schema.Usage{InputTokens: 5000}},
+			{StopReason: "completed", Blocks: []schema.ContentBlock{modelText("and concluded.")}, Usage: schema.Usage{InputTokens: 5000}},
+		}}
+		psSteer := provider.NewRegistry()
+		psSteer.Register("openai", pSteer)
+		eSteer := harness.New(harness.Config{
+			AutoCompact:      true,
+			CompactionConfig: compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
+		}, store.NewMemoryStore(), psSteer, nil, nil, nil)
+		thSteer, err := eSteer.CreateThread(t.Context(), schema.Thread{Provider: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ys, err := eSteer.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID:    thSteer.ID,
+			Prompt:      "Begin",
+			ShouldYield: func() bool { return true },
+		})
+		if err != nil || ys.Continuation == nil {
+			t.Fatalf("steer yield = %+v, %v", ys, err)
+		}
+		finalSteer, err := eSteer.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID: thSteer.ID,
+			Prompt:   "Also add conclusion",
+			Resume:   &harness.TurnContinuation{Steps: ys.Continuation.Steps, LastInputTokens: 5000},
+		})
+		if err != nil || finalSteer.Compacted || finalSteer.Status != "completed" {
+			t.Fatalf("steered resume should skip AutoCompact until truncation_resume is sampled: %+v, %v", finalSteer, err)
+		}
+		if len(pSteer.calls[1].Messages) < 4 ||
+			!strings.Contains(pSteer.calls[1].Messages[1].Blocks[0].Text, "Steer partial ") ||
+			pSteer.calls[1].Messages[len(pSteer.calls[1].Messages)-1].Blocks[0].Text != "Also add conclusion" {
+			t.Fatalf("steered resume lost partial text or steer input: %+v", pSteer.calls[1].Messages)
 		}
 	})
 }

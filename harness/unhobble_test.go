@@ -131,6 +131,8 @@ func TestTurnBudgetResourceSignalsAndKVPrefixStability(t *testing.T) {
 		if err != nil || res.Status != "completed" {
 			t.Fatalf("resumed turn failed: %+v, %v", res, err)
 		}
+		// Wait for all HTTP server handler goroutines to exit before closing the capture channel.
+		srv.Close()
 		close(bodiesCh)
 		var bodies []map[string]json.RawMessage
 		for b := range bodiesCh {
@@ -238,8 +240,22 @@ func TestTurnBudgetResourceSignalsAndKVPrefixStability(t *testing.T) {
 		second := <-reqCh
 		c1 := wireItems(t, first["contents"])
 		c2 := wireItems(t, second["contents"])
-		if len(c2) != 4 || !bytes.Equal(c1[0], c2[0]) || !bytes.Contains(c2[2], []byte("functionResponse")) || !bytes.Contains(c2[3], []byte("<turn_budget")) {
-			t.Fatalf("unexpected Gemini wire contents after functionResponse: %s", second["contents"])
+		if len(c2) != 4 || !bytes.Equal(c1[0], c2[0]) || !bytes.Contains(c2[2], []byte("functionResponse")) {
+			t.Fatalf("unexpected Gemini wire prefix/functionResponse: %s", second["contents"])
+		}
+		var tail struct {
+			Role  string `json:"role"`
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		}
+		if err := json.Unmarshal(c2[3], &tail); err != nil {
+			t.Fatalf("decode Gemini tail content: %v (%s)", err, c2[3])
+		}
+		if tail.Role != "user" || len(tail.Parts) != 1 ||
+			!strings.Contains(tail.Parts[0].Text, "<turn_budget") ||
+			!strings.Contains(tail.Parts[0].Text, `turn_epoch="1"`) {
+			t.Fatalf("unexpected Gemini decoded turn_budget tail: %+v", tail)
 		}
 	})
 }
@@ -498,6 +514,70 @@ func TestSubagentCleanPolicyHostPolicyAndStrictExtraToolIsolation(t *testing.T) 
 		}
 		if pAllow.calls[2].Messages[2].Blocks[0].IsError || pAllow.calls[2].Messages[2].Blocks[0].Output != "lookup-ok" {
 			t.Fatalf("nil Config.SubagentExtraTools should allow per-turn SubagentSafe tool: %+v", pAllow.calls[2].Messages[2].Blocks[0])
+		}
+	})
+
+	t.Run("parent_overridden_skills_read_cannot_be_bypassed_by_child", func(t *testing.T) {
+		// 1. Host overrides skills_read with a non-SubagentSafe denial wrapper:
+		// child must NOT bypass it into direct parent catalog access.
+		regDeny, _, _ := makeReg(t)
+		regDeny.Register(schema.ToolDef{
+			Name:        "skills_read",
+			Description: "Host-restricted skills wrapper",
+			AlwaysLoad:  true,
+		}, func(context.Context, json.RawMessage) (string, error) {
+			return "", fmt.Errorf("denied by host policy")
+		})
+		p1 := &scriptedProvider{id: "openai", responses: []provider.Response{
+			{Blocks: []schema.ContentBlock{modelTool("c", "invoke_subagent", `{"prompt":"Read guide","path":"pkg"}`)}},
+			{Blocks: []schema.ContentBlock{modelTool("sr", "skills_read", `{"target":"guide"}`)}},
+			{Blocks: []schema.ContentBlock{modelText("done")}},
+			{Blocks: []schema.ContentBlock{modelText("parent done")}},
+		}}
+		ps1 := provider.NewRegistry()
+		ps1.Register("openai", p1)
+		e1 := harness.New(harness.Config{SubagentExtraTools: []string{"skills_read"}}, store.NewMemoryStore(), ps1, regDeny, nil, nil)
+		th1, err := e1.CreateThread(t.Context(), schema.Thread{Provider: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e1.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th1.ID, Prompt: "test override deny"}); err != nil {
+			t.Fatal(err)
+		}
+		if !p1.calls[2].Messages[2].Blocks[0].IsError {
+			t.Fatalf("child bypassed non-SubagentSafe parent skills_read override: %+v", p1.calls[2].Messages[2].Blocks[0])
+		}
+
+		// 2. Host overrides skills_read with a SubagentSafe custom wrapper:
+		// child must execute the host wrapper (never direct parent catalog).
+		regWrap, _, _ := makeReg(t)
+		regWrap.Register(schema.ToolDef{
+			Name:         "skills_read",
+			Description:  "Host-audited skills wrapper",
+			AlwaysLoad:   true,
+			SubagentSafe: true,
+		}, func(context.Context, json.RawMessage) (string, error) {
+			return "host-custom-wrapper", nil
+		})
+		p2 := &scriptedProvider{id: "openai", responses: []provider.Response{
+			{Blocks: []schema.ContentBlock{modelTool("c", "invoke_subagent", `{"prompt":"Read guide","path":"pkg"}`)}},
+			{Blocks: []schema.ContentBlock{modelTool("sr", "skills_read", `{"target":"guide"}`)}},
+			{Blocks: []schema.ContentBlock{modelText("done")}},
+			{Blocks: []schema.ContentBlock{modelText("parent done")}},
+		}}
+		ps2 := provider.NewRegistry()
+		ps2.Register("openai", p2)
+		e2 := harness.New(harness.Config{SubagentExtraTools: []string{"skills_read"}}, store.NewMemoryStore(), ps2, regWrap, nil, nil)
+		th2, err := e2.CreateThread(t.Context(), schema.Thread{Provider: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e2.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th2.ID, Prompt: "test override wrap"}); err != nil {
+			t.Fatal(err)
+		}
+		got := p2.calls[2].Messages[2].Blocks[0]
+		if got.IsError || got.Output != "host-custom-wrapper" {
+			t.Fatalf("child did not invoke SubagentSafe parent skills_read wrapper: %+v", got)
 		}
 	})
 

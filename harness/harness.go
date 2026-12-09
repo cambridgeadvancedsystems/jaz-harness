@@ -299,6 +299,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		previousSteps           int
 		truncationContinuations int
 		stepReserved            bool
+		declinedCompactionPause bool
 	)
 	turnDeadline := req.TurnDeadline
 	turnStartedAt := req.TurnStartedAt
@@ -543,27 +544,16 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			hadToolActivity = hasAnyToolActivity(resp)
 		}
 
-		// Persist server-side compaction checkpoints before sanitizing truncated
-		// tails, but on truncated responses ONLY when the codec verified the
-		// compaction block completed cleanly (never replacing history with a
-		// partial or null compaction marker).
-		var (
-			savedBlocks     []schema.ContentBlock
-			savedNative     *schema.NativeEnvelope
-			serverCompacted bool
-		)
-		if !truncated || resp.CompactionComplete {
-			savedBlocks, savedNative, serverCompacted, err = e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
-			if err != nil {
-				return finishErr(err)
-			}
-			if serverCompacted {
-				compacted = true
-				lastInputTokens = 0
-			}
-		} else {
-			savedBlocks = resp.Blocks
-			savedNative = resp.Native
+		// Persist any codec-validated server compaction checkpoints (per-block
+		// validation omits declined content:null or interrupted compaction blocks
+		// on both truncated and non-truncated responses).
+		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
+		if err != nil {
+			return finishErr(err)
+		}
+		if serverCompacted {
+			compacted = true
+			lastInputTokens = 0
 		}
 		if truncated {
 			savedBlocks = partialAssistantBlocks(savedBlocks)
@@ -704,7 +694,17 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		switch strings.ToLower(strings.TrimSpace(resp.StopReason)) {
 		case "compaction":
 			if !serverCompacted {
-				return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
+				// Official Anthropic behavior: a declined/null compaction pause
+				// keeps original history untouched. Resume once from the retained
+				// history with server compaction disabled for the remainder of the
+				// turn; fail closed if the server pauses without a checkpoint again.
+				if declinedCompactionPause {
+					return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
+				}
+				declinedCompactionPause = true
+				provCompaction = nil
+				heartbeat("compaction_declined_resume")
+				continue
 			}
 			if err := journal.appendUser(runCtx, buildUserBlocks("Continue.", nil)); err != nil {
 				return finishErr(err)

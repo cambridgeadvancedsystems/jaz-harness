@@ -37,6 +37,7 @@ type RichHandler func(ctx context.Context, args json.RawMessage) (Result, error)
 type entry struct {
 	def     schema.ToolDef
 	handler RichHandler
+	builtin bool
 }
 
 type ctxKey int
@@ -465,6 +466,12 @@ func (r *Registry) registerBuiltins() {
 			}
 			return r.skills.Read(ctx, p.Target)
 		})
+		r.mu.Lock()
+		if ent, ok := r.entries["skills_read"]; ok {
+			ent.builtin = true
+			r.entries["skills_read"] = ent
+		}
+		r.mu.Unlock()
 	}
 
 	if r.plugins != nil {

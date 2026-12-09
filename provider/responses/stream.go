@@ -228,7 +228,6 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			if !HasOpaqueCompaction(item) {
 				return result, errors.New("responses stream returned an empty encrypted compaction item")
 			}
-			result.CompactionComplete = true
 		}
 		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
 		decoded, hostedDone := decodeOutputItemWithActivity(rawItems[i], isHosted)

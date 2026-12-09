@@ -145,8 +145,10 @@ func (r *Registry) ChildWorkspaceWithOptions(scope string, writable bool, opts C
 				continue
 			}
 			// Built-in skills_read in a child subagent must NEVER invoke
-			// parent MCP clients; expose a local/snapshot-only reader instead.
-			if name == "skills_read" && catalog != nil && ent.def.ServerID == "" && ent.def.PluginID == "" {
+			// parent MCP clients and must NEVER bypass a host-overridden
+			// skills_read registration; expose the local/snapshot-only reader
+			// ONLY when the unmodified built-in entry is active.
+			if name == "skills_read" && ent.builtin && catalog != nil {
 				child.Register(schema.ToolDef{
 					Name:        "skills_read",
 					Description: "Read a local or snapshot skill's SKILL.md instructions or reference document by skill name or skill:// URI.",
