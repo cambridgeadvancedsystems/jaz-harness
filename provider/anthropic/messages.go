@@ -397,7 +397,36 @@ type anthropicCaps struct {
 }
 
 func matchesModelPrefix(norm, prefix string) bool {
-	return norm == prefix || strings.HasPrefix(norm, prefix+"-") || strings.HasPrefix(norm, prefix+".")
+	if norm == prefix {
+		return true
+	}
+	if !strings.HasPrefix(norm, prefix+"-") {
+		return false
+	}
+	tail := strings.TrimPrefix(norm, prefix+"-")
+	if tail == "latest" || tail == "preview" {
+		return true
+	}
+	// Accept standard YYYYMMDD dated snapshots (e.g. 20260205) and Bedrock -vN tails.
+	if len(tail) == 8 && isAllDigits(tail) && strings.HasPrefix(tail, "20") {
+		return true
+	}
+	if strings.HasPrefix(tail, "v") && len(tail) > 1 && isAllDigits(tail[1:]) {
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isDateAPIVersionAtLeast(version, cutoff string) bool {
@@ -419,7 +448,8 @@ func anthropicModelCapabilities(model string, mode Mode, apiVersion string) anth
 		matchesModelPrefix(norm, "claude-sonnet-5-5"),
 		matchesModelPrefix(norm, "claude-haiku-5-5"),
 		matchesModelPrefix(norm, "claude-fable-5"),
-		matchesModelPrefix(norm, "claude-mythos-5"):
+		matchesModelPrefix(norm, "claude-mythos-5"),
+		matchesModelPrefix(norm, "claude-mythos-preview"):
 		caps = anthropicCaps{
 			adaptiveThinking:        true,
 			supportsXHighEffort:     true,
@@ -501,13 +531,17 @@ func anthropicModelCapabilities(model string, mode Mode, apiVersion string) anth
 			maxOutputTokensCap:      64_000,
 		}
 	case matchesModelPrefix(norm, "claude-3-5-sonnet"),
-		matchesModelPrefix(norm, "claude-3-5-haiku"),
-		matchesModelPrefix(norm, "claude-3-opus"),
-		matchesModelPrefix(norm, "claude-3-sonnet"),
-		matchesModelPrefix(norm, "claude-3-haiku"):
+		matchesModelPrefix(norm, "claude-3-5-haiku"):
 		caps = anthropicCaps{
 			defaultMaxTokens:   8_192,
 			maxOutputTokensCap: 8_192,
+		}
+	case matchesModelPrefix(norm, "claude-3-opus"),
+		matchesModelPrefix(norm, "claude-3-sonnet"),
+		matchesModelPrefix(norm, "claude-3-haiku"):
+		caps = anthropicCaps{
+			defaultMaxTokens:   4_096,
+			maxOutputTokensCap: 4_096,
 		}
 	default:
 		caps = anthropicCaps{

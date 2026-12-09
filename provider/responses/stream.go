@@ -147,6 +147,8 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 					} else if isHostedOutputItemType(meta.Type) || isHosted(meta.CallID, meta.Name) {
 						hasToolActivity = true
 						emitHostedOnce(firstNonEmpty(meta.CallID, meta.ID), hostedDisplayName(meta.Type, meta.Name), "")
+					} else if meta.Type != "" && !isNonToolOutputItemType(meta.Type) {
+						hasToolActivity = true
 					}
 				}
 			}
@@ -190,6 +192,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				msg = ev.Response.Error.Message
 			}
 			return errors.New(msg)
+		default:
+			if isToolStreamEvent(evType) {
+				hasToolActivity = true
+			}
 		}
 		return nil
 	})
@@ -218,8 +224,11 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 	}
 	for i, item := range rawItems {
-		if isCompactionItemType(RawItemType(item)) && !HasOpaqueCompaction(item) {
-			return result, errors.New("responses stream returned an empty encrypted compaction item")
+		if isCompactionItemType(RawItemType(item)) {
+			if !HasOpaqueCompaction(item) {
+				return result, errors.New("responses stream returned an empty encrypted compaction item")
+			}
+			result.CompactionComplete = true
 		}
 		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
 		decoded, hostedDone := decodeOutputItemWithActivity(rawItems[i], isHosted)
@@ -235,9 +244,35 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 	return result, nil
 }
 
+func isNonToolOutputItemType(t string) bool {
+	switch t {
+	case "message", "reasoning", "compaction", "compaction_summary", "context_compaction", "configuration_update":
+		return true
+	default:
+		return false
+	}
+}
+
+func isToolStreamEvent(evType string) bool {
+	for _, prefix := range []string{
+		"response.mcp_call.",
+		"response.mcp_list_tools.",
+		"response.file_search_call.",
+		"response.web_search_call.",
+		"response.code_interpreter_call.",
+		"response.custom_tool_call.",
+		"response.computer_call.",
+	} {
+		if strings.HasPrefix(evType, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func rawItemHasToolActivity(raw json.RawMessage, decoded []schema.ContentBlock) bool {
 	kind := RawItemType(raw)
-	if kind == "function_call" || isHostedOutputItemType(kind) {
+	if kind == "function_call" || isHostedOutputItemType(kind) || (kind != "" && !isNonToolOutputItemType(kind)) {
 		return true
 	}
 	for _, b := range decoded {
@@ -294,7 +329,10 @@ func ensureResponsesCallID(raw json.RawMessage, responseID string, ordinal int) 
 
 func isHostedOutputItemType(t string) bool {
 	switch t {
-	case "web_search_call", "x_search_call", "image_generation_call", "custom_tool_call", "code_interpreter_call":
+	case "web_search_call", "web_fetch_call", "x_search_call", "image_generation_call",
+		"custom_tool_call", "code_interpreter_call", "mcp_call", "mcp_list_tools",
+		"mcp_approval_request", "file_search_call", "computer_call", "local_shell_call",
+		"shell_call", "apply_patch_call":
 		return true
 	default:
 		return false

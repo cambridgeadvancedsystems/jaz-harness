@@ -259,9 +259,10 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace stri
 		continuationToken string
 		usage             schema.Usage
 		input             geminiUsageInput
-		sawDone           bool
-		steps             = make(map[int]*interactionStepAcc)
-		completedSteps    []json.RawMessage
+		sawDone               bool
+		streamHasToolActivity bool
+		steps                 = make(map[int]*interactionStepAcc)
+		completedSteps        []json.RawMessage
 	)
 
 	err := provider.ScanLines(r, provider.DefaultMaxLineBytes, func(rawLine string) error {
@@ -348,6 +349,9 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace stri
 				stepMap:   stepMap,
 			}
 			steps[ev.Index] = acc
+			if st.Type != "" && st.Type != "thought" && st.Type != "model_output" && st.Type != "text" {
+				streamHasToolActivity = true
+			}
 			if emit != nil {
 				switch st.Type {
 				case "function_call":
@@ -362,6 +366,10 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace stri
 			acc := steps[ev.Index]
 			if acc == nil || ev.Delta == nil {
 				return nil
+			}
+			switch ev.Delta.Type {
+			case "function_call", "google_search_call", "url_context_call", "code_execution_call":
+				streamHasToolActivity = true
 			}
 			switch ev.Delta.Type {
 			case "thought_signature":
@@ -466,7 +474,7 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace stri
 	}
 	attachInteractionsCitations(rawItems, canonical)
 
-	hasToolActivity := false
+	hasToolActivity := streamHasToolActivity
 	for _, b := range canonical {
 		if b.Type == schema.BlockToolCall || b.Type == schema.BlockHostedToolCall || b.Type == schema.BlockHostedToolResult {
 			hasToolActivity = true

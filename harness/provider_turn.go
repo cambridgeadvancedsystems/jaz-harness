@@ -61,6 +61,7 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 	next.Usage.Add(prior.Usage)
 	next.ContextInputTokens = prior.ContextInputTokens
 	next.HasToolActivity = prior.HasToolActivity || next.HasToolActivity
+	next.CompactionComplete = prior.CompactionComplete || next.CompactionComplete
 	switch {
 	case next.Native == nil:
 		next.Native = prior.Native
@@ -191,6 +192,16 @@ func hasNonBlankText(blocks []schema.ContentBlock) bool {
 		}
 	}
 	return false
+}
+
+func joinTextBlocks(blocks []schema.ContentBlock) string {
+	var b strings.Builder
+	for _, blk := range blocks {
+		if blk.Type == schema.BlockText && blk.Text != "" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return b.String()
 }
 
 func partialAssistantBlocks(blocks []schema.ContentBlock) []schema.ContentBlock {

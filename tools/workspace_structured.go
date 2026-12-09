@@ -134,6 +134,7 @@ func (r *Registry) ChildWorkspaceWithOptions(scope string, writable bool, opts C
 	}
 	if len(opts.ExtraTools) > 0 {
 		r.mu.RLock()
+		catalog := r.skills
 		for _, rawName := range opts.ExtraTools {
 			name := strings.TrimSpace(rawName)
 			if name == "" || isSubagentRestrictedExtraTool(name) || child.Has(name) {
@@ -141,6 +142,26 @@ func (r *Registry) ChildWorkspaceWithOptions(scope string, writable bool, opts C
 			}
 			ent, ok := r.entries[name]
 			if !ok {
+				continue
+			}
+			// Built-in skills_read in a child subagent must NEVER invoke
+			// parent MCP clients; expose a local/snapshot-only reader instead.
+			if name == "skills_read" && catalog != nil && ent.def.ServerID == "" && ent.def.PluginID == "" {
+				child.Register(schema.ToolDef{
+					Name:        "skills_read",
+					Description: "Read a local or snapshot skill's SKILL.md instructions or reference document by skill name or skill:// URI.",
+					InputSchema: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string","description":"Skill name or skill:// URI"}},"required":["target"]}`),
+					AlwaysLoad:  true,
+					Category:    "core",
+				}, func(_ context.Context, args json.RawMessage) (string, error) {
+					var p struct {
+						Target string `json:"target"`
+					}
+					if err := json.Unmarshal(args, &p); err != nil {
+						return "", err
+					}
+					return catalog.ReadLocal(p.Target)
+				})
 				continue
 			}
 			// Require positive host-owned delegability; never promote external

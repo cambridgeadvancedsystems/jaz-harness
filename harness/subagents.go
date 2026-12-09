@@ -145,18 +145,23 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	}}, nil
 }
 
-// resolveSubagentExtraTools determines effective extra tools for a child turn.
-// A non-nil per-turn slice (including an explicit empty slice) restricts/revokes
-// global Config.SubagentExtraTools via intersection when global extras are set.
+// resolveSubagentExtraTools determines effective extra tools for a child turn:
+//   - If Config.SubagentExtraTools is nil, per-turn TurnRequest.SubagentExtraTools is used.
+//   - If Config.SubagentExtraTools is non-nil (including an explicit empty slice to deny all),
+//     per-turn TurnRequest.SubagentExtraTools can only restrict (intersect) it, never widen it.
+//   - A non-nil empty TurnRequest.SubagentExtraTools always revokes all extras for that turn.
 func (e *Engine) resolveSubagentExtraTools(parent TurnRequest) []string {
+	if e.cfg.SubagentExtraTools == nil {
+		return parent.SubagentExtraTools
+	}
+	if len(e.cfg.SubagentExtraTools) == 0 {
+		return nil
+	}
 	if parent.SubagentExtraTools == nil {
 		return e.cfg.SubagentExtraTools
 	}
 	if len(parent.SubagentExtraTools) == 0 {
 		return nil
-	}
-	if len(e.cfg.SubagentExtraTools) == 0 {
-		return parent.SubagentExtraTools
 	}
 	allowed := make(map[string]struct{}, len(e.cfg.SubagentExtraTools))
 	for _, name := range e.cfg.SubagentExtraTools {

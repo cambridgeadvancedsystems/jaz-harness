@@ -286,6 +286,27 @@ func (c *Catalog) Read(ctx context.Context, target string) (string, error) {
 	return "", fmt.Errorf("skill resource %q not found in %s", matchedURI, matchedSkill.Name)
 }
 
+// ReadLocal resolves a skill name or URI strictly from local or in-memory
+// snapshot resources, rejecting remote MCP and plugin-backed skills without
+// making any external network or MCP calls.
+func (c *Catalog) ReadLocal(target string) (string, error) {
+	q := strings.TrimSpace(target)
+	if q == "" {
+		return "", fmt.Errorf("skill name or uri is required")
+	}
+	matchedSkill, matchedURI := c.resolve(q)
+	if matchedSkill == nil {
+		return "", fmt.Errorf("skill %q not found", target)
+	}
+	if matchedSkill.Source == SourceMCP || matchedSkill.MCPClient != nil || matchedSkill.PluginID != "" {
+		return "", fmt.Errorf("skill %q is external/remote and unavailable in delegated read-only mode", matchedSkill.Name)
+	}
+	if content, ok := matchedSkill.Resources[matchedURI]; ok {
+		return content, nil
+	}
+	return "", fmt.Errorf("skill resource %q not found in %s", matchedURI, matchedSkill.Name)
+}
+
 // Exact package URI wins over an exact main-resource URI, then the longest
 // enclosing package, then a bare name. Ties use the lexically first URI.
 func (c *Catalog) resolve(query string) (*Skill, string) {

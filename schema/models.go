@@ -166,6 +166,9 @@ var builtinModelSpecs = []ModelSpec{
 	anthropicSpec("claude-3-7-sonnet", 200_000, 64_000, 0.82, 165_000, 3.00, 0.30, 15.00),
 	anthropicSpec("claude-3-5-sonnet", 200_000, 8_192, 0.82, 165_000, 3.00, 0.30, 15.00),
 	anthropicSpec("claude-3-5-haiku", 200_000, 8_192, 0.85, 165_000, 0.80, 0.08, 4.00),
+	anthropicSpec("claude-3-opus", 200_000, 4_096, 0.82, 165_000, 15.00, 1.50, 75.00),
+	anthropicSpec("claude-3-sonnet", 200_000, 4_096, 0.82, 165_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-3-haiku", 200_000, 4_096, 0.85, 165_000, 0.25, 0.03, 1.25),
 
 	// Google Gemini (Vertex AI & Gemini API; 1M models compact at 400k by default)
 	geminiSpec("gemini-4-carbon", 3.00, 0.30, 15.00),
@@ -225,6 +228,9 @@ func LookupModel(providerName, modelID string) ModelSpec {
 		out.ID = modelID
 		if providerName != "" {
 			out.Provider = providerName
+		}
+		if strings.EqualFold(strings.TrimSpace(providerName), "bedrock_anthropic") && NormalizeModelSlug(builtinModelSpecs[bestIdx].ID) == "claude-sonnet-4-6" {
+			out.MaxOutputTokens = 64_000
 		}
 		return out
 	}

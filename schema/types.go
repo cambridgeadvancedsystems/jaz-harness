@@ -158,6 +158,7 @@ type Message struct {
 	SampledThroughSeq int64           `json:"sampled_through_seq,omitempty"`
 	HistoryScope      string          `json:"history_scope,omitempty"`
 	TurnControl       bool            `json:"turn_control,omitempty"`
+	TurnControlKind   string          `json:"turn_control_kind,omitempty"`
 	ID                string          `json:"id"`
 	Seq               int64           `json:"seq"`
 	TurnEpoch         int64           `json:"turn_epoch,omitempty"`

@@ -15,6 +15,7 @@ const (
 )
 
 type turnBudgetSignal struct {
+	epoch         int64
 	now           time.Time
 	startedAt     time.Time
 	deadline      time.Time
@@ -33,6 +34,10 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 	}
 
 	var attrs []string
+	if sig.epoch > 0 {
+		attrs = append(attrs, fmt.Sprintf("turn_epoch=%q", fmt.Sprintf("%d", sig.epoch)))
+	}
+	baseAttrs := len(attrs)
 	timeUrgent := false
 	timeExpired := false
 	if !sig.deadline.IsZero() {
@@ -85,7 +90,7 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 		}
 	}
 
-	if len(attrs) == 0 {
+	if len(attrs) == baseAttrs {
 		return ""
 	}
 
@@ -104,6 +109,9 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 	default:
 		note = "Pace remaining work within the turn deadline."
 	}
+	if sig.epoch > 0 {
+		note = fmt.Sprintf("Turn epoch %d only: %s", sig.epoch, note)
+	}
 	return fmt.Sprintf("<turn_budget %s>%s</turn_budget>", strings.Join(attrs, " "), note)
 }
 
@@ -121,16 +129,6 @@ func effectiveStepBudget(steps, localMax int, budget *turnBudget, reserve int64)
 		}
 	}
 	return remaining, maxSteps, sharedConstrained
-}
-
-func canAcquireNextStep(steps, localMax int, budget *turnBudget, reserve int64) bool {
-	if localMax > 0 && steps >= localMax {
-		return false
-	}
-	if budget != nil && budget.maxSteps > 0 && budget.steps.Load() <= reserve {
-		return false
-	}
-	return true
 }
 
 func formatCompactDuration(d time.Duration) string {

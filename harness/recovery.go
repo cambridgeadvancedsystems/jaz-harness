@@ -149,6 +149,25 @@ func (j *turnJournal) priorSampledThrough() int64 {
 	return 0
 }
 
+// epochTruncationState recovers the durable per-epoch truncation continuation
+// count and whether a truncation resume control message is currently pending
+// at the tail of visible history (surviving lease yields and crash recovery).
+func (j *turnJournal) epochTruncationState() (count int, pendingResume bool) {
+	for _, msg := range j.messages {
+		if msg.TurnEpoch == j.epoch && msg.TurnControl && msg.TurnControlKind == "truncation_resume" {
+			count++
+		}
+	}
+	visible := j.visible()
+	if n := len(visible); n > 0 {
+		last := visible[n-1]
+		if last.TurnEpoch == j.epoch && last.TurnControl && last.TurnControlKind == "truncation_resume" {
+			pendingResume = true
+		}
+	}
+	return count, pendingResume
+}
+
 // A revised authorization scope starts a new history boundary. Only the
 // contiguous authorized suffix is replayed, even if a prior scope is reused.
 func authorizedHistory(messages []schema.Message, scope string) ([]schema.Message, int64) {

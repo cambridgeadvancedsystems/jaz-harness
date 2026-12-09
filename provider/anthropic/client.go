@@ -174,6 +174,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 
 	caps := anthropicModelCapabilities(req.Model, c.cfg.Mode, c.cfg.APIVersion)
 
+	callerExplicitMax := req.MaxOutputTokens > 0
 	maxTokens := req.MaxOutputTokens
 	if maxTokens <= 0 {
 		maxTokens = caps.defaultMaxTokens
@@ -204,7 +205,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 			thinkingBudget = 0
 		}
 		if thinkingBudget > 0 {
-			if maxTokens <= thinkingBudget {
+			if !callerExplicitMax && maxTokens <= thinkingBudget {
 				needed := thinkingBudget + 8192
 				if caps.maxOutputTokensCap > 0 && needed > caps.maxOutputTokensCap {
 					needed = caps.maxOutputTokensCap

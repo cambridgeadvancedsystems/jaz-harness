@@ -298,7 +298,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		steps                   int
 		previousSteps           int
 		truncationContinuations int
-		pendingTruncationResume bool
+		stepReserved            bool
 	)
 	turnDeadline := req.TurnDeadline
 	turnStartedAt := req.TurnStartedAt
@@ -438,13 +438,17 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				return finishErr(err)
 			}
 		}
-		if err := nextStep(); err != nil {
+		if stepReserved {
+			stepReserved = false
+		} else if err := nextStep(); err != nil {
 			return finishErr(err)
 		}
 		heartbeat(fmt.Sprintf("step:%d", steps))
 		// Never mutate old messages in-place; prefixes remain byte-identical
 		// until a durable compaction checkpoint is committed.
 		visible := journal.visible()
+		journalTruncCount, pendingTruncationResume := journal.epochTruncationState()
+		truncationContinuations = max(truncationContinuations, journalTruncCount)
 
 		if e.cfg.AutoCompact && !pendingTruncationResume && e.compactor.ShouldCompact(modelSpec, lastInputTokens, prefix.Policy.Instructions, visible) {
 			cp, did, cerr := meter.compact(runCtx, p, provider.CompactRequest{
@@ -491,14 +495,14 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			PriorCacheThroughSeq: journal.priorSampledThrough(),
 		}).ResolvePrefix()
 
-		pendingTruncationResume = false
-		stepEmittedText := false
+		stepStartLen := assistantText.Len()
+		var stepStreamed strings.Builder
 		emit := func(ch provider.StreamChunk) {
 			heartbeat("stream:" + string(ch.Kind))
 			switch ch.Kind {
 			case provider.DeltaText:
 				if ch.Text != "" {
-					stepEmittedText = true
+					stepStreamed.WriteString(ch.Text)
 					assistantText.WriteString(ch.Text)
 				}
 				e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, map[string]any{
@@ -539,26 +543,49 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			hadToolActivity = hasAnyToolActivity(resp)
 		}
 
-		// If the provider performed server-side compaction (e.g. Anthropic
-		// compact-2026-01-12 or OpenAI context_management), persist a durable
-		// checkpoint covering everything prior to this response BEFORE sanitizing
-		// any truncated tail so completed checkpoints are never dropped.
-		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
-		if err != nil {
-			return finishErr(err)
-		}
-		if serverCompacted {
-			compacted = true
-			lastInputTokens = 0
+		// Persist server-side compaction checkpoints before sanitizing truncated
+		// tails, but on truncated responses ONLY when the codec verified the
+		// compaction block completed cleanly (never replacing history with a
+		// partial or null compaction marker).
+		var (
+			savedBlocks     []schema.ContentBlock
+			savedNative     *schema.NativeEnvelope
+			serverCompacted bool
+		)
+		if !truncated || resp.CompactionComplete {
+			savedBlocks, savedNative, serverCompacted, err = e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
+			if err != nil {
+				return finishErr(err)
+			}
+			if serverCompacted {
+				compacted = true
+				lastInputTokens = 0
+			}
+		} else {
+			savedBlocks = resp.Blocks
+			savedNative = resp.Native
 		}
 		if truncated {
 			savedBlocks = partialAssistantBlocks(savedBlocks)
 			savedNative = nil
 		}
-		if !stepEmittedText {
-			for _, b := range savedBlocks {
-				if b.Type == schema.BlockText && b.Text != "" {
-					assistantText.WriteString(b.Text)
+		// Reconcile authoritative terminal text against streamed deltas so
+		// terminal-only responses or mixed streamed+terminal shards never lose
+		// AssistantText or drop missing delta events.
+		if terminalText := joinTextBlocks(savedBlocks); terminalText != "" {
+			streamed := stepStreamed.String()
+			if terminalText != streamed {
+				if strings.HasPrefix(terminalText, streamed) {
+					missing := terminalText[len(streamed):]
+					assistantText.WriteString(missing)
+					e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, map[string]any{
+						"delta": missing,
+					})
+				} else {
+					prior := assistantText.String()[:stepStartLen]
+					assistantText.Reset()
+					assistantText.WriteString(prior)
+					assistantText.WriteString(terminalText)
 				}
 			}
 		}
@@ -580,12 +607,20 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			if !hadToolActivity &&
 				hasNonBlankText(savedBlocks) &&
 				isExplicitOutputLimitTruncation(resp) &&
-				truncationContinuations < maxTruncationContinuations &&
-				canAcquireNextStep(steps, e.cfg.MaxStepsPerTurn, budget, reserve) {
+				truncationContinuations < maxTruncationContinuations {
+				// Atomically reserve the continuation step when a step budget is
+				// active so concurrent sibling steps cannot leave an orphan
+				// truncation_resume control message in durable history.
+				if e.cfg.MaxStepsPerTurn > 0 || (budget != nil && budget.maxSteps > 0) {
+					if err := nextStep(); err != nil {
+						return finishErr(fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
+					}
+					stepReserved = true
+				}
 				truncationContinuations++
-				pendingTruncationResume = true
 				contText := "Your previous response hit the output token limit and was truncated. Continue directly from where you left off without repeating earlier text."
 				if footer := formatTurnBudgetFooter(turnBudgetSignal{
+					epoch:         epoch,
 					startedAt:     turnStartedAt,
 					deadline:      turnDeadline,
 					steps:         steps,
@@ -597,9 +632,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 					contText += "\n" + footer
 				}
 				if err := journal.append(runCtx, schema.Message{
-					Role:        schema.RoleUser,
-					TurnControl: true,
-					Blocks:      buildUserBlocks(contText, nil),
+					Role:            schema.RoleUser,
+					TurnControl:     true,
+					TurnControlKind: "truncation_resume",
+					Blocks:          buildUserBlocks(contText, nil),
 				}); err != nil {
 					return finishErr(err)
 				}
@@ -643,6 +679,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				return finishErr(err)
 			}
 			if footer := formatTurnBudgetFooter(turnBudgetSignal{
+				epoch:         epoch,
 				startedAt:     turnStartedAt,
 				deadline:      turnDeadline,
 				steps:         steps,
@@ -653,9 +690,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				usedSubagent:  batchIncludesSubagent(calls),
 			}); footer != "" {
 				if err := journal.append(runCtx, schema.Message{
-					Role:        schema.RoleUser,
-					TurnControl: true,
-					Blocks:      buildUserBlocks(footer, nil),
+					Role:            schema.RoleUser,
+					TurnControl:     true,
+					TurnControlKind: "turn_budget",
+					Blocks:          buildUserBlocks(footer, nil),
 				}); err != nil {
 					return finishErr(err)
 				}

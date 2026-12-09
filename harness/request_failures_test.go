@@ -17,6 +17,8 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
 	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider/anthropic"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider/gemini"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider/openai"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 	"github.com/cambridgeadvancedsystems/jaz-harness/store"
@@ -439,20 +441,200 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 			t.Fatalf("stream-only unfinished tool call must fail closed: res=%+v err=%v", res, err)
 		}
 
-		// 3. Explicit max_output_tokens with terminal-only output_text (no deltas) auto-continues and populates AssistantText.
+		// 3. Explicit max_output_tokens with streamed prefix + terminal-only suffix auto-continues, reconciles full text, and publishes missing delta events.
 		var calls atomic.Int32
 		srvCont := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if calls.Add(1) == 1 {
-				writeEvents(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Terminal 1 "}]}]}}`)
+				writeEvents(w,
+					`{"type":"response.output_text.delta","delta":"Part "}`,
+					`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Part 1 "}]}]}}`,
+				)
 				return
 			}
-			writeEvents(w, `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Terminal 2"}]}]}}`)
+			writeEvents(w, `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Part 2"}]}]}}`)
 		}))
 		defer srvCont.Close()
 		ec, thc := openAIHarness(t, store.NewMemoryStore(), srvCont, harness.Config{}, nil)
 		res, err := ec.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thc.ID, Prompt: "hi"})
-		if err != nil || res.Status != "completed" || res.Steps != 2 || res.AssistantText != "Terminal 1 Terminal 2" {
-			t.Fatalf("terminal-only SSE continuation = %+v, %v", res, err)
+		if err != nil || res.Status != "completed" || res.Steps != 2 || res.AssistantText != "Part 1 Part 2" {
+			t.Fatalf("mixed streamed+terminal SSE continuation = %+v, %v", res, err)
+		}
+		evs, err := ec.Store().ListEventsAfter(t.Context(), thc.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var deltaJoined strings.Builder
+		for _, ev := range evs {
+			if ev.Type == schema.EventAssistantDelta {
+				if s, ok := ev.Payload["delta"].(string); ok {
+					deltaJoined.WriteString(s)
+				}
+			}
+		}
+		if deltaJoined.String() != "Part 1 Part 2" {
+			t.Fatalf("published assistant deltas = %q, want %q", deltaJoined.String(), "Part 1 Part 2")
+		}
+
+		// 4. Responses mcp_call / file_search_call on a truncated stream fails closed.
+		srvMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeEvents(w,
+				`{"type":"response.output_item.added","item":{"type":"mcp_call","id":"mc_1","name":"jira_list"}}`,
+				`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking jira"}]}]}}`,
+			)
+		}))
+		defer srvMCP.Close()
+		em, thm := openAIHarness(t, store.NewMemoryStore(), srvMCP, harness.Config{}, nil)
+		if res, err := em.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thm.ID, Prompt: "hi"}); err == nil || res.Steps != 1 {
+			t.Fatalf("mcp_call stream activity must fail closed: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("anthropic_sse_interrupted_and_null_compaction_preserve_history_while_completed_compaction_commits", func(t *testing.T) {
+		runAnthropicSSE := func(t *testing.T, replies []string) (*harness.Engine, schema.Thread, harness.TurnResult, error) {
+			t.Helper()
+			var n atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				idx := int(n.Add(1)) - 1
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, replies[idx])
+			}))
+			t.Cleanup(srv.Close)
+			ps := provider.NewRegistry()
+			ps.Register("anthropic", anthropic.New(anthropic.Config{BaseURL: srv.URL, APIKey: "k", HTTPClient: srv.Client()}))
+			st := store.NewMemoryStore()
+			e := harness.New(harness.Config{NativeServerCompaction: true}, st, ps, nil, nil, nil)
+			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "anthropic", Model: "claude-sonnet-4-6"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "keep history"})
+			return e, th, res, err
+		}
+
+		// Interrupted compaction (no content_block_stop) + max_tokens must NOT commit checkpoint.
+		e1, th1, _, err1 := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"half summary\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\n",
+		})
+		if err1 == nil {
+			t.Fatal("expected truncation error for interrupted compaction")
+		}
+		if _, found, err := e1.Store().LatestCompaction(t.Context(), th1.ID); err != nil || found {
+			t.Fatalf("interrupted compaction must not commit checkpoint: found=%v err=%v", found, err)
+		}
+
+		// Explicit null compaction + max_tokens must NOT commit checkpoint.
+		e2, th2, _, err2 := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\n",
+		})
+		if err2 == nil {
+			t.Fatal("expected truncation error for null compaction")
+		}
+		if _, found, err := e2.Store().LatestCompaction(t.Context(), th2.ID); err != nil || found {
+			t.Fatalf("null compaction must not commit checkpoint: found=%v err=%v", found, err)
+		}
+
+		// Completed compaction (content_block_stop + non-empty) + truncated text commits checkpoint AND auto-continues cleanly.
+		e3, th3, res3, err3 := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m3\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Valid summary.\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"After compact \"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":10}}\n\n",
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m4\",\"usage\":{\"input_tokens\":20}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"done.\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+		})
+		if err3 != nil || !res3.Compacted || res3.AssistantText != "After compact done." {
+			t.Fatalf("completed compaction + truncated text = %+v, %v", res3, err3)
+		}
+		if cp, found, err := e3.Store().LatestCompaction(t.Context(), th3.ID); err != nil || !found || cp.SummaryText != "Valid summary." {
+			t.Fatalf("completed compaction checkpoint missing: %+v found=%v err=%v", cp, found, err)
+		}
+	})
+
+	t.Run("gemini_interactions_stream_only_tool_call_omitted_from_terminal_steps_fails_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"lookup\"}}\n\n")
+			fmt.Fprint(w, "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"model\":\"gemini-4-neon\",\"status\":\"max_tokens\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}]}]}}\n\n")
+		}))
+		defer srv.Close()
+
+		ps := provider.NewRegistry()
+		ps.Register("vertex", gemini.New(gemini.Config{
+			ProviderID: "vertex",
+			Mode:       gemini.ModeVertex,
+			Surface:    gemini.SurfaceInteractions,
+			BaseURL:    srv.URL,
+			APIKey:     "relay",
+			RelayMode:  true,
+			HTTPClient: srv.Client(),
+		}))
+		e := harness.New(harness.Config{}, store.NewMemoryStore(), ps, nil, nil, nil)
+		th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex", Model: "gemini-4-neon"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "hi"})
+		if err == nil || res.Steps != 1 {
+			t.Fatalf("interactions stream-only tool call must fail closed: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("yield_plus_auto_compact_tail_1_preserves_partial_text_and_steps_only_fallback_enforces_cap", func(t *testing.T) {
+		p := &scriptedProvider{id: "openai", wireFormat: "openai_responses", responses: []provider.Response{
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("Partial 1 ")}, Usage: schema.Usage{InputTokens: 5000}},
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("Partial 2 ")}, Usage: schema.Usage{InputTokens: 5000}},
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("Partial 3")}, Usage: schema.Usage{InputTokens: 5000}},
+		}}
+		providers := provider.NewRegistry()
+		providers.Register("openai", p)
+		st := store.NewMemoryStore()
+		e := harness.New(harness.Config{
+			AutoCompact:      true,
+			CompactionConfig: compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
+		}, st, providers, nil, nil, nil)
+		th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "openai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Yield immediately after first truncation continuation is queued.
+		y1, err := e.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID:    th.ID,
+			Prompt:      "Start",
+			ShouldYield: func() bool { return true },
+		})
+		if err != nil || y1.Continuation == nil {
+			t.Fatalf("first yield = %+v, %v", y1, err)
+		}
+		// Resume with Steps-only continuation (simulating lease crash / Cloud fallback dropping TruncationContinuations).
+		y2, err := e.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID:    th.ID,
+			Resume:      &harness.TurnContinuation{Steps: y1.Continuation.Steps, LastInputTokens: 5000},
+			ShouldYield: func() bool { return true },
+		})
+		if err != nil || y2.Continuation == nil || y2.Compacted {
+			t.Fatalf("second yield should skip AutoCompact on pending truncation resume: %+v, %v", y2, err)
+		}
+		// Partial 1 must still be visible verbatim in step 2 (not summarized away by AutoCompact!).
+		if !strings.Contains(p.calls[1].Messages[1].Blocks[0].Text, "Partial 1 ") {
+			t.Fatalf("AutoCompact destroyed partial text before resume: %+v", p.calls[1].Messages)
+		}
+		// Third truncation with Steps-only fallback must still hit durable epoch limit of 2 and fail closed!
+		res3, err3 := e.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID: th.ID,
+			Resume:   &harness.TurnContinuation{Steps: y2.Continuation.Steps},
+		})
+		if err3 == nil || res3.Status != "failed" || len(p.calls) != 3 {
+			t.Fatalf("durable epoch truncation cap did not hold across Steps-only fallback: res=%+v err=%v calls=%d", res3, err3, len(p.calls))
 		}
 	})
 }

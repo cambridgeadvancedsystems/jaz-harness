@@ -89,6 +89,7 @@ type Response struct {
 	StopReason         string
 	IncompleteReason   string // explicit provider-reported incomplete reason (e.g. max_output_tokens, max_tokens, content_filter)
 	HasToolActivity    bool   // authoritative codec-level flag: true if any local or hosted tool activity appeared in stream or raw output
+	CompactionComplete bool   // codec-validated: true if a server-side compaction block completed cleanly
 	ContinuationToken  string // Gemini 4 long-decode continuation token when status requires continuation
 }
 

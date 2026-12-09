@@ -37,6 +37,7 @@ type blockAcc struct {
 	inputBuf       strings.Builder
 	compactionBuf  strings.Builder
 	compactionNull bool
+	stopped        bool
 	redactedData   string
 	rawServer      json.RawMessage
 	citations      []schema.Citation
@@ -237,6 +238,10 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 				})
 			}
 		}
+	case "content_block_stop":
+		if blk := a.blocks[ev.Index]; blk != nil {
+			blk.stopped = true
+		}
 	case "message_delta":
 		if ev.Delta != nil && ev.Delta.StopReason != "" {
 			a.stopReason = ev.Delta.StopReason
@@ -259,8 +264,9 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 	sort.Ints(indices)
 
 	var (
-		canonical []schema.ContentBlock
-		rawNative []json.RawMessage
+		canonical          []schema.ContentBlock
+		rawNative          []json.RawMessage
+		compactionComplete bool
 	)
 
 	for _, idx := range indices {
@@ -271,6 +277,9 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 			var nativeContent any = content
 			if content == "" && blk.compactionNull {
 				nativeContent = nil
+			}
+			if blk.stopped && !blk.compactionNull && strings.TrimSpace(content) != "" {
+				compactionComplete = true
 			}
 			nativeMap := map[string]any{
 				"type":    "compaction",
@@ -392,6 +401,7 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		StopReason:         a.stopReason,
 		IncompleteReason:   incompleteReason,
 		HasToolActivity:    a.hasToolActivity,
+		CompactionComplete: compactionComplete,
 		Native: &schema.NativeEnvelope{
 			Provider:   a.providerID,
 			WireFormat: WireFormat,
