@@ -185,13 +185,17 @@ func TestRevokedScopeCannotReenterReplayThroughCheckpoint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-requests
+		if wire := <-requests; strings.Contains(wire, "revoked-legacy-instructions") {
+			t.Fatalf("unscoped thread instructions crossed into scoped turn: %s", wire)
+		}
 	}
 	if _, ok, attempts, err := e.CompactThreadMeasured(t.Context(), th.ID, "grant-a", provider.Diagnostics{}); err != nil || !ok ||
 		len(attempts) != 1 || attempts[0].Usage.InputTokens != 15 {
 		t.Fatalf("failed to save scoped native checkpoint: %v / %v / %+v", err, ok, attempts)
 	}
-	<-requests
+	if wire := <-requests; strings.Contains(wire, "revoked-legacy-instructions") {
+		t.Fatalf("unscoped thread instructions crossed into scoped compaction: %s", wire)
+	}
 	for _, scope := range []string{"grant-b", "grant-a"} {
 		result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "authorized input", AuthorizationScope: scope})
 		if err != nil || len(result.Requests) != 1 {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
@@ -20,7 +21,8 @@ func TestDirectVertexNativeReplaySurvivesTokenRefresh(t *testing.T) {
 		authorization string
 		body          string
 	}
-	requests := make(chan wireRequest, 4)
+	requests := make(chan wireRequest, 5)
+	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -29,14 +31,22 @@ func TestDirectVertexNativeReplaySurvivesTokenRefresh(t *testing.T) {
 			return
 		}
 		requests <- wireRequest{authorization: r.Header.Get("Authorization"), body: string(body)}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		fmt.Fprint(w, "data: {\"responseId\":\"prior\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"answer\",\"thoughtSignature\":\"signed-prior-answer\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 	}))
 	defer srv.Close()
 
 	credentials := gemini.VertexCredentials{AccessToken: "first-token", Principal: "principal-a"}
+	sourceCalls := 0
 	p, err := factory.New(factory.ProfileConfig{
 		Provider: "vertex", VertexProject: "project", BaseURL: srv.URL, HTTPClient: srv.Client(),
-		VertexCredentials: func(context.Context) (gemini.VertexCredentials, error) { return credentials, nil },
+		VertexCredentials: func(context.Context) (gemini.VertexCredentials, error) {
+			sourceCalls++
+			return credentials, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +57,10 @@ func TestDirectVertexNativeReplaySurvivesTokenRefresh(t *testing.T) {
 	if err != nil || first.Native == nil {
 		t.Fatalf("first request: native=%+v err=%v", first.Native, err)
 	}
-	<-requests
+	initial, retry := <-requests, <-requests
+	if sourceCalls != 1 || retry != initial || retry.authorization != "Bearer first-token" {
+		t.Fatal("initial request and retry must use the same credential and body")
+	}
 	req.Messages = append(req.Messages,
 		schema.Message{Role: schema.RoleAssistant, Blocks: first.Blocks, Native: first.Native},
 		schema.Message{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "next question"}}},

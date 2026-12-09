@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
 	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
@@ -41,7 +42,10 @@ func TestHTTPThreadSystemPromptStaysInStaticPrefix(t *testing.T) {
 	requests := make(chan provider.Request, 2)
 	reg := provider.NewRegistry()
 	reg.Register("echo", echoProvider{requests: requests})
-	engine := harness.New(harness.Config{BaseSystemPrompt: "base instructions"}, store.NewMemoryStore(), reg, nil, nil, nil)
+	engine := harness.New(harness.Config{
+		BaseSystemPrompt: "base instructions",
+		CompactionConfig: compact.Config{TailMessages: 1},
+	}, store.NewMemoryStore(), reg, nil, nil, nil)
 	srv := httptest.NewServer(server.New(server.Config{}, engine).Handler())
 	defer srv.Close()
 	client := server.NewClient(srv.URL, "", srv.Client())
@@ -49,12 +53,14 @@ func TestHTTPThreadSystemPromptStaysInStaticPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, prompt := range []string{"first request", "second request"} {
-		result, err := client.RunTurn(t.Context(), thread.ID, prompt, false)
-		if err != nil || result.AssistantText != "echo:"+prompt {
-			t.Fatalf("RunTurn(%q): result=%+v err=%v", prompt, result, err)
+	assertPrefix := func() {
+		t.Helper()
+		var req provider.Request
+		select {
+		case req = <-requests:
+		default:
+			t.Fatal("expected a provider request")
 		}
-		req := <-requests
 		if req.Prefix == nil || req.Prefix.Policy.Instructions != "base instructions\n\nthread instructions" {
 			t.Fatalf("system prefix = %+v", req.Prefix)
 		}
@@ -64,6 +70,17 @@ func TestHTTPThreadSystemPromptStaysInStaticPrefix(t *testing.T) {
 			}
 		}
 	}
+	for _, prompt := range []string{"first request", "second request"} {
+		result, err := client.RunTurn(t.Context(), thread.ID, prompt, false)
+		if err != nil || result.AssistantText != "echo:"+prompt {
+			t.Fatalf("RunTurn(%q): result=%+v err=%v", prompt, result, err)
+		}
+		assertPrefix()
+	}
+	if err := client.Compact(t.Context(), thread.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertPrefix()
 }
 
 func TestClientServerHTTPAndSSEReplay(t *testing.T) {

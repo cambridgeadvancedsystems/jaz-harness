@@ -58,7 +58,7 @@ func (c *Client) GenerateImage(ctx context.Context, req provider.ImageGeneration
 		return provider.ImageGenerationResponse{}, err
 	}
 
-	resp, err := c.doHTTPWithAccept(ctx, endpoint, body, "application/json")
+	resp, err := c.send(ctx, endpoint, body, "application/json", c.credentials)
 	if err != nil {
 		return provider.ImageGenerationResponse{}, err
 	}

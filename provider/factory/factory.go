@@ -116,10 +116,6 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
 	case "vertex", "vertex_gemini", "vertex_interactions":
-		var ts gemini.TokenSource
-		if cfg.GCPTokenSource != nil {
-			ts = gemini.TokenSource(cfg.GCPTokenSource)
-		}
 		surface := cfg.GeminiSurface
 		if kind == "vertex_interactions" && surface == "" {
 			surface = gemini.SurfaceInteractions
@@ -132,7 +128,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			APIKey:            cfg.APIKey,
 			Project:           cfg.VertexProject,
 			Location:          cfg.VertexLocation,
-			TokenSource:       ts,
+			TokenSource:       gemini.TokenSource(cfg.GCPTokenSource),
 			VertexCredentials: cfg.VertexCredentials,
 			RelayMode:         cfg.RelayMode,
 			ExtraHeaders:      cfg.ExtraHeaders,

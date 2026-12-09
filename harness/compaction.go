@@ -41,7 +41,7 @@ func (e *Engine) CompactThreadMeasured(ctx context.Context, threadID, authorizat
 	}
 	active := journal.visible()
 
-	policy := threadPolicy(e.stablePolicy(), th, authorizationScope)
+	policy := threadPolicy(e.stablePolicy(), th.SystemPrompt, authorizationScope)
 	tokensBefore := compact.EstimateTokens(policy.Instructions, active)
 	diagnostics.TurnEpoch = th.TurnEpoch
 	meter := turnMeter{engine: e, thread: th, spec: schema.LookupModel(th.Provider, th.Model), diagnostics: diagnostics}

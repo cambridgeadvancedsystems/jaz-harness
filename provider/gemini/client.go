@@ -37,17 +37,6 @@ const (
 	SurfaceInteractions    APISurface = "interactions"     // Stateless Vertex v1beta1 Interactions API (store=false)
 )
 
-type TokenSource func(ctx context.Context) (string, error)
-
-// VertexCredentials pairs an access token with the authenticated principal that
-// owns it. Principal must be stable across refresh and change on account switch.
-type VertexCredentials struct {
-	AccessToken string
-	Principal   string
-}
-
-type VertexCredentialSource func(context.Context) (VertexCredentials, error)
-
 type Config struct {
 	ProviderID        string // "vertex" | "gemini"
 	Mode              Mode
@@ -218,70 +207,24 @@ func (c *Client) endpointForModel(model string) (string, error) {
 	return c.endpointForModelAction(model, "streamGenerateContent?alt=sse")
 }
 
-func (c *Client) doHTTP(ctx context.Context, endpoint string, body []byte) (*http.Response, error) {
-	return c.doHTTPWithAccept(ctx, endpoint, body, "text/event-stream")
-}
-
-func (c *Client) doHTTPWithAccept(ctx context.Context, endpoint string, body []byte, accept string) (*http.Response, error) {
+func (c *Client) send(ctx context.Context, endpoint string, body []byte, accept string, authorize func(context.Context) (requestCredentials, error)) (*http.Response, error) {
 	return provider.DoWithRetry(ctx, 3, func(_ int) (*http.Response, error) {
-		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if rerr != nil {
-			return nil, rerr
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", accept)
 		for k, v := range c.cfg.ExtraHeaders {
 			httpReq.Header.Set(k, v)
 		}
-		switch {
-		case c.cfg.RelayMode:
-			if c.cfg.APIKey != "" {
-				httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-			} else if c.cfg.TokenSource != nil {
-				tok, terr := c.token(ctx)
-				if terr != nil {
-					return nil, terr
-				}
-				httpReq.Header.Set("Authorization", "Bearer "+tok)
-			}
-		case c.cfg.Mode == ModeAIStudio:
-			if c.cfg.APIKey != "" {
-				httpReq.Header.Set("x-goog-api-key", c.cfg.APIKey)
-			}
-		default:
-			tok, terr := c.token(ctx)
-			if terr != nil {
-				return nil, terr
-			}
-			httpReq.Header.Set("Authorization", "Bearer "+tok)
+		creds, err := authorize(ctx)
+		if err != nil {
+			return nil, err
 		}
+		creds.apply(httpReq.Header)
 		return provider.DoHTTP(c.httpClient, httpReq)
 	})
-}
-
-type pinnedTokenKey struct{}
-
-func (c *Client) token(ctx context.Context) (string, error) {
-	if token, ok := ctx.Value(pinnedTokenKey{}).(string); ok {
-		return token, nil
-	}
-	credentials, err := c.credentials(ctx)
-	return credentials.AccessToken, err
-}
-
-func (c *Client) credentials(ctx context.Context) (VertexCredentials, error) {
-	if c.cfg.Mode == ModeVertex && !c.cfg.RelayMode && c.cfg.VertexCredentials != nil {
-		credentials, err := c.cfg.VertexCredentials(ctx)
-		if err == nil && (strings.TrimSpace(credentials.Principal) == "" || strings.TrimSpace(credentials.AccessToken) == "") {
-			return VertexCredentials{}, errors.New("vertex gemini: access token and authenticated principal are required")
-		}
-		return credentials, err
-	}
-	if c.cfg.TokenSource == nil {
-		return VertexCredentials{}, errors.New("vertex gemini: TokenSource not configured")
-	}
-	token, err := c.cfg.TokenSource(ctx)
-	return VertexCredentials{AccessToken: token}, err
 }
 
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
@@ -298,26 +241,11 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if err != nil {
 		return out, err
 	}
-	credentials := VertexCredentials{AccessToken: c.cfg.APIKey}
-	if c.cfg.Mode == ModeVertex && !c.cfg.RelayMode || c.cfg.RelayMode && c.cfg.APIKey == "" && c.cfg.TokenSource != nil {
-		credentials, err = c.credentials(ctx)
-		if err != nil {
-			return out, err
-		}
-		ctx = context.WithValue(ctx, pinnedTokenKey{}, credentials.AccessToken)
+	creds, err := c.credentials(ctx)
+	if err != nil {
+		return out, err
 	}
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	if c.cfg.RelayMode && req.AuthorizationScope != "" {
-		credentials.AccessToken = ""
-	}
-	var owner string
-	if credentials.Principal != "" {
-		owner = provider.ReplayScope("vertex-principal/v1", c.cfg.Project, credentials.Principal, string(headers))
-	} else {
-		// Bearer-only sources retain token-bound isolation until they supply a principal.
-		owner = provider.ReplayScope(credentials.AccessToken, string(headers))
-	}
-	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, owner)
+	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, c.replayOwner(creds, req.AuthorizationScope))
 	if req.ContinuationScope != "" && req.ContinuationScope != scope {
 		return out, errors.New("gemini continuation authorization scope changed")
 	}
@@ -333,7 +261,10 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, wire)
 	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, out.ID, err) }()
 
-	resp, err := c.doHTTP(ctx, endpoint, body)
+	// Retries use the credential that authorized the native history above.
+	resp, err := c.send(ctx, endpoint, body, "text/event-stream", func(context.Context) (requestCredentials, error) {
+		return creds, nil
+	})
 	if err != nil {
 		return out, err
 	}

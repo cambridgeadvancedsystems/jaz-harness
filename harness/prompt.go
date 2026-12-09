@@ -36,7 +36,7 @@ func (e *Engine) turnPrefix(th schema.Thread, req TurnRequest, p provider.Provid
 		}
 		policy = *req.Policy
 	}
-	policy = threadPolicy(policy, th, req.AuthorizationScope)
+	policy = threadPolicy(policy, th.SystemPrompt, req.AuthorizationScope)
 	if req.Manifest != nil {
 		return provider.PromptPrefix{Policy: policy, Manifest: *req.Manifest}, nil
 	}
@@ -50,9 +50,13 @@ func (e *Engine) turnPrefix(th schema.Thread, req TurnRequest, p provider.Provid
 	return provider.PromptPrefix{Policy: policy, Manifest: manifest}, err
 }
 
-func threadPolicy(policy provider.StablePolicy, th schema.Thread, authorizationScope string) provider.StablePolicy {
-	instructions := strings.TrimSpace(th.SystemPrompt)
-	if authorizationScope != "" || instructions == "" {
+// The host supplies its own authorized instructions for scoped turns.
+func threadPolicy(policy provider.StablePolicy, instructions, authorizationScope string) provider.StablePolicy {
+	if authorizationScope != "" {
+		return policy
+	}
+	instructions = strings.TrimSpace(instructions)
+	if instructions == "" {
 		return policy
 	}
 	if policy.Instructions != "" {
