@@ -60,6 +60,7 @@ func combineContinuation(prior, next provider.Response) provider.Response {
 	next.Blocks = append(prior.Blocks, next.Blocks...)
 	next.Usage.Add(prior.Usage)
 	next.ContextInputTokens = prior.ContextInputTokens
+	next.HasToolActivity = prior.HasToolActivity || next.HasToolActivity
 	switch {
 	case next.Native == nil:
 		next.Native = prior.Native
@@ -123,34 +124,83 @@ func postCompactionNative(native *schema.NativeEnvelope, marker json.RawMessage)
 
 const maxTruncationContinuations = 2
 
-func hasToolCallBlocks(blocks []schema.ContentBlock) bool {
-	for _, b := range blocks {
-		if b.Type == schema.BlockToolCall {
+func hasAnyToolActivity(resp provider.Response) bool {
+	if resp.HasToolActivity {
+		return true
+	}
+	for _, b := range resp.Blocks {
+		if b.Type == schema.BlockToolCall || b.Type == schema.BlockHostedToolCall || b.Type == schema.BlockHostedToolResult {
 			return true
+		}
+	}
+	if resp.Native != nil {
+		for _, raw := range resp.Native.RawItems {
+			var meta struct {
+				Type  string            `json:"type"`
+				Parts []json.RawMessage `json:"parts"`
+			}
+			if json.Unmarshal(raw, &meta) != nil {
+				continue
+			}
+			switch meta.Type {
+			case "function_call", "tool_use", "server_tool_use",
+				"web_search_call", "x_search_call", "image_generation_call",
+				"custom_tool_call", "code_interpreter_call",
+				"web_search_tool_result", "web_fetch_tool_result", "tool_search_tool_result",
+				"google_search_call", "url_context_call":
+				return true
+			}
+			for _, part := range meta.Parts {
+				var p map[string]json.RawMessage
+				if json.Unmarshal(part, &p) == nil {
+					if _, ok := p["functionCall"]; ok {
+						return true
+					}
+					if _, ok := p["toolCall"]; ok {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
 }
 
-func isOutputTokenTruncation(reason string) bool {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "max_tokens", "length", "incomplete", "max_output_tokens", "finish_reason_max_tokens":
+func isExplicitOutputLimitTruncation(resp provider.Response) bool {
+	reason := strings.ToLower(strings.TrimSpace(resp.IncompleteReason))
+	if reason != "" {
+		switch reason {
+		case "max_tokens", "max_output_tokens", "length", "finish_reason_max_tokens":
+			return true
+		default:
+			return false
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(resp.StopReason)) {
+	case "max_tokens", "max_output_tokens", "length", "finish_reason_max_tokens":
 		return true
 	default:
 		return false
 	}
 }
 
-func partialAssistantResponse(resp provider.Response) provider.Response {
-	// A token-limited response may include incomplete tool JSON that a codec
-	// sanitized into valid arguments. Persist only safely replayable content.
-	var blocks []schema.ContentBlock
-	for _, b := range resp.Blocks {
-		if b.Type == schema.BlockText || b.Type == schema.BlockImage {
-			blocks = append(blocks, b)
+func hasNonBlankText(blocks []schema.ContentBlock) bool {
+	for _, b := range blocks {
+		if b.Type == schema.BlockText && strings.TrimSpace(b.Text) != "" {
+			return true
 		}
 	}
-	resp.Blocks = blocks
-	resp.Native = nil
-	return resp
+	return false
+}
+
+func partialAssistantBlocks(blocks []schema.ContentBlock) []schema.ContentBlock {
+	// A token-limited response may include incomplete tool JSON that a codec
+	// sanitized into valid arguments. Persist only safely replayable content.
+	var safe []schema.ContentBlock
+	for _, b := range blocks {
+		if b.Type == schema.BlockText || b.Type == schema.BlockImage {
+			safe = append(safe, b)
+		}
+	}
+	return safe
 }

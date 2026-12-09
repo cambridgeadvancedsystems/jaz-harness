@@ -274,7 +274,12 @@ func (e *Engine) generateSummary(
 	observe func([]provider.RequestUsage, schema.Usage),
 ) (string, error) {
 	summaryMsgs := make([]schema.Message, 0, len(req.Messages)+3)
-	summaryMsgs = append(summaryMsgs, req.Messages...)
+	for _, m := range req.Messages {
+		if m.TurnControl {
+			continue
+		}
+		summaryMsgs = append(summaryMsgs, m)
+	}
 	summaryMsgs = append(summaryMsgs, schema.Message{
 		Role:   schema.RoleUser,
 		Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: compactionPrompt}},
@@ -361,6 +366,9 @@ func BuildFallbackSummary(msgs []schema.Message) string {
 	var b strings.Builder
 	b.WriteString("[Compacted conversation summary — cross-provider fallback digest]\n")
 	for _, m := range msgs {
+		if m.TurnControl {
+			continue
+		}
 		for _, blk := range m.Blocks {
 			var line string
 			switch blk.Type {

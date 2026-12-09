@@ -451,11 +451,12 @@ func (r *Registry) registerBuiltins() {
 
 	if r.skills != nil {
 		r.Register(schema.ToolDef{
-			Name:        "skills_read",
-			Description: "Read a skill's SKILL.md instructions or reference document by skill name or skill:// URI (supports local, cloud snapshot, and MCP SEP-2640 skills).",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string","description":"Skill name or skill:// URI"}},"required":["target"]}`),
-			AlwaysLoad:  true,
-			Category:    "core",
+			Name:         "skills_read",
+			Description:  "Read a skill's SKILL.md instructions or reference document by skill name or skill:// URI (supports local, cloud snapshot, and MCP SEP-2640 skills).",
+			InputSchema:  json.RawMessage(`{"type":"object","properties":{"target":{"type":"string","description":"Skill name or skill:// URI"}},"required":["target"]}`),
+			AlwaysLoad:   true,
+			SubagentSafe: true,
+			Category:     "core",
 		}, func(ctx context.Context, args json.RawMessage) (string, error) {
 			var p struct {
 				Target string `json:"target"`

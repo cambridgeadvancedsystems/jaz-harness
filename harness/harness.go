@@ -18,11 +18,9 @@ import (
 
 type Config struct {
 	MaxStepsPerTurn             int // positive values opt in to a shared model-step budget
-	MaxConcurrentSubagents      int // max parallel subagents per turn (default 8)
-	SubagentAllowExec           bool
-	SubagentAllowScopedWrite    bool
+	MaxConcurrentSubagents      int // max parallel subagents per turn (default 8, max 32)
 	SubagentExtraTools          []string
-	SubagentTools               func(parent *tools.Registry, scope string, writable bool) *tools.Registry
+	SubagentPolicy              string // optional host-supplied child-safe instructions appended to delegated subagent policy
 	EnableNativeCache           bool
 	DefaultHostedTools          bool
 	EnableNativeImageGeneration bool // opt-in OpenAI/Azure Responses native hosted image_generation tool
@@ -52,17 +50,21 @@ type TurnRequest struct {
 	EnableImageGeneration *bool // optional per-turn override for native hosted image_generation (OpenAI/Azure)
 	MaxOutputTokens       int
 	CachedContent         string // optional Gemini 2.5/3 cachedContent name
-	// TurnDeadline is an optional wall-clock deadline for the turn; zero means no deadline.
+	// TurnDeadline is an optional advisory wall-clock deadline used for KV-safe
+	// <turn_budget> resource signals (use context.WithDeadline for hard enforcement).
 	TurnDeadline time.Time
-	// TurnStartedAt is the optional turn start time; defaults to time.Now() when TurnDeadline is set.
+	// TurnStartedAt is the optional turn start time; defaults once to time.Now()
+	// when TurnDeadline is set and is preserved across Resume continuations.
 	TurnStartedAt time.Time
 	// SubagentWritablePaths authorizes scoped writes under these workspace-relative directories.
-	SubagentWritablePaths    []string
-	SubagentAllowExec        bool
-	SubagentAllowScopedWrite bool
-	SubagentExtraTools       []string
-	SubagentTools            func(parent *tools.Registry, scope string, writable bool) *tools.Registry
-	Heartbeat                func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
+	// Explicit non-root paths are required per turn; empty disables scoped_write.
+	SubagentWritablePaths []string
+	// SubagentExtraTools optionally selects host-owned SubagentSafe extra tools for subagents.
+	// A non-nil slice restricts (intersects) Config.SubagentExtraTools; an empty non-nil slice revokes them.
+	SubagentExtraTools []string
+	// SubagentPolicy appends optional host-supplied child-safe constraints to delegated subagent instructions.
+	SubagentPolicy string
+	Heartbeat      func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
 	// Resume uses the existing epoch and skips the turn-start event.
 	// A host can supply new input, or leave Prompt and Images empty to resume from durable history.
 	Resume *TurnContinuation
@@ -74,12 +76,15 @@ type TurnRequest struct {
 // TurnContinuation carries model-loop counters that cannot be recovered
 // from history alone, such as the input-token reset after compaction.
 type TurnContinuation struct {
-	Binding           string // identifies the same epoch, provider, model, and authorization scope
-	Prefix            *provider.PromptPrefix
-	RequestSequence   int
-	RoutingCheckpoint []byte `json:"-"` // sensitive; persist separately in protected storage
-	Steps             int
-	LastInputTokens   int64
+	Binding                 string // identifies the same epoch, provider, model, and authorization scope
+	Prefix                  *provider.PromptPrefix
+	RequestSequence         int
+	RoutingCheckpoint       []byte `json:"-"` // sensitive; persist separately in protected storage
+	Steps                   int
+	LastInputTokens         int64
+	TruncationContinuations int
+	TurnStartedAt           time.Time
+	TurnDeadline            time.Time
 }
 
 type TurnResult struct {
@@ -293,19 +298,28 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		steps                   int
 		previousSteps           int
 		truncationContinuations int
+		pendingTruncationResume bool
 	)
+	turnDeadline := req.TurnDeadline
 	turnStartedAt := req.TurnStartedAt
-	if !req.TurnDeadline.IsZero() && turnStartedAt.IsZero() {
-		turnStartedAt = time.Now()
-	}
 	if req.Resume != nil {
 		lastInputTokens = req.Resume.LastInputTokens
 		previousSteps = req.Resume.Steps
+		truncationContinuations = req.Resume.TruncationContinuations
+		if turnDeadline.IsZero() {
+			turnDeadline = req.Resume.TurnDeadline
+		}
+		if turnStartedAt.IsZero() {
+			turnStartedAt = req.Resume.TurnStartedAt
+		}
 		meter.diagnostics.Sequence = max(req.Resume.RequestSequence, previousSteps)
 		routeState, err = provider.RestoreTurnState(th.ID, epoch, req.Resume.RoutingCheckpoint)
 		if err != nil {
 			return TurnResult{}, fmt.Errorf("restore provider turn state: %w", err)
 		}
+	}
+	if !turnDeadline.IsZero() && turnStartedAt.IsZero() {
+		turnStartedAt = time.Now()
 	}
 	heartbeat := func(detail string) {
 		if req.Heartbeat != nil {
@@ -369,7 +383,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		reserve = 1 // Leave the parent a model step to process the child result.
 	} else {
 		control.InvokeSubagent = func(callCtx context.Context, request tools.SubagentRequest) (tools.Result, error) {
-			return e.invokeSubagent(callCtx, th, req, budget, request)
+			return e.invokeSubagent(callCtx, th, req, turnStartedAt, turnDeadline, budget, request)
 		}
 	}
 
@@ -403,12 +417,15 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				Steps:             steps,
 				Compacted:         compacted,
 				Continuation: &TurnContinuation{
-					Steps:             previousSteps + steps,
-					Binding:           binding,
-					LastInputTokens:   lastInputTokens,
-					Prefix:            &prefix,
-					RoutingCheckpoint: routeState.MarshalCheckpoint(),
-					RequestSequence:   meter.diagnostics.Sequence,
+					Steps:                   previousSteps + steps,
+					Binding:                 binding,
+					LastInputTokens:         lastInputTokens,
+					Prefix:                  &prefix,
+					RoutingCheckpoint:       routeState.MarshalCheckpoint(),
+					RequestSequence:         meter.diagnostics.Sequence,
+					TruncationContinuations: truncationContinuations,
+					TurnStartedAt:           turnStartedAt,
+					TurnDeadline:            turnDeadline,
 				},
 			}, nil
 		}
@@ -429,7 +446,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		// until a durable compaction checkpoint is committed.
 		visible := journal.visible()
 
-		if e.cfg.AutoCompact && e.compactor.ShouldCompact(modelSpec, lastInputTokens, prefix.Policy.Instructions, visible) {
+		if e.cfg.AutoCompact && !pendingTruncationResume && e.compactor.ShouldCompact(modelSpec, lastInputTokens, prefix.Policy.Instructions, visible) {
 			cp, did, cerr := meter.compact(runCtx, p, provider.CompactRequest{
 				Model: th.Model, Policy: prefix.Policy, Messages: visible, CacheKey: th.ID,
 				AuthorizationScope: req.AuthorizationScope,
@@ -474,11 +491,16 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			PriorCacheThroughSeq: journal.priorSampledThrough(),
 		}).ResolvePrefix()
 
+		pendingTruncationResume = false
+		stepEmittedText := false
 		emit := func(ch provider.StreamChunk) {
 			heartbeat("stream:" + string(ch.Kind))
 			switch ch.Kind {
 			case provider.DeltaText:
-				assistantText.WriteString(ch.Text)
+				if ch.Text != "" {
+					stepEmittedText = true
+					assistantText.WriteString(ch.Text)
+				}
 				e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, map[string]any{
 					"delta": ch.Text,
 				})
@@ -512,16 +534,15 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			lastInputTokens = resp.ContextInputTokens
 		}
 		truncated := provider.IsTruncatedStopReason(resp.StopReason)
-		hadToolCalls := false
+		hadToolActivity := false
 		if truncated {
-			hadToolCalls = hasToolCallBlocks(resp.Blocks)
-			resp = partialAssistantResponse(resp)
+			hadToolActivity = hasAnyToolActivity(resp)
 		}
 
 		// If the provider performed server-side compaction (e.g. Anthropic
 		// compact-2026-01-12 or OpenAI context_management), persist a durable
-		// checkpoint covering everything prior to this response so future turns
-		// and cross-provider switches remain consistent.
+		// checkpoint covering everything prior to this response BEFORE sanitizing
+		// any truncated tail so completed checkpoints are never dropped.
 		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
 		if err != nil {
 			return finishErr(err)
@@ -529,6 +550,17 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		if serverCompacted {
 			compacted = true
 			lastInputTokens = 0
+		}
+		if truncated {
+			savedBlocks = partialAssistantBlocks(savedBlocks)
+			savedNative = nil
+		}
+		if !stepEmittedText {
+			for _, b := range savedBlocks {
+				if b.Type == schema.BlockText && b.Text != "" {
+					assistantText.WriteString(b.Text)
+				}
+			}
 		}
 
 		if len(savedBlocks) > 0 || (savedNative != nil && len(savedNative.RawItems) > 0) {
@@ -545,20 +577,30 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		if truncated {
-			if !hadToolCalls && len(savedBlocks) > 0 && isOutputTokenTruncation(resp.StopReason) && truncationContinuations < maxTruncationContinuations {
+			if !hadToolActivity &&
+				hasNonBlankText(savedBlocks) &&
+				isExplicitOutputLimitTruncation(resp) &&
+				truncationContinuations < maxTruncationContinuations &&
+				canAcquireNextStep(steps, e.cfg.MaxStepsPerTurn, budget, reserve) {
 				truncationContinuations++
+				pendingTruncationResume = true
 				contText := "Your previous response hit the output token limit and was truncated. Continue directly from where you left off without repeating earlier text."
 				if footer := formatTurnBudgetFooter(turnBudgetSignal{
 					startedAt:     turnStartedAt,
-					deadline:      req.TurnDeadline,
+					deadline:      turnDeadline,
 					steps:         steps,
+					epochSteps:    previousSteps + steps,
 					localMaxSteps: e.cfg.MaxStepsPerTurn,
 					budget:        budget,
 					reserve:       reserve,
 				}); footer != "" {
 					contText += "\n" + footer
 				}
-				if err := journal.appendUser(runCtx, buildUserBlocks(contText, nil)); err != nil {
+				if err := journal.append(runCtx, schema.Message{
+					Role:        schema.RoleUser,
+					TurnControl: true,
+					Blocks:      buildUserBlocks(contText, nil),
+				}); err != nil {
 					return finishErr(err)
 				}
 				heartbeat("truncation_resume")
@@ -566,7 +608,6 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}
 			return finishErr(fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
 		}
-		truncationContinuations = 0
 
 		// Collect local tool calls (hosted tools were already executed server-side by the LLM provider).
 		var calls []schema.ContentBlock
@@ -588,24 +629,6 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}
 			results, toolUsage := e.executeToolCalls(toolCtx, th.ID, epoch, calls)
 			meter.total.Add(toolUsage)
-			if len(results) > 0 {
-				if footer := formatTurnBudgetFooter(turnBudgetSignal{
-					startedAt:     turnStartedAt,
-					deadline:      req.TurnDeadline,
-					steps:         steps,
-					localMaxSteps: e.cfg.MaxStepsPerTurn,
-					budget:        budget,
-					reserve:       reserve,
-					usedSubagent:  batchIncludesSubagent(calls),
-				}); footer != "" {
-					last := &results[len(results)-1]
-					if last.Output == "" {
-						last.Output = footer
-					} else {
-						last.Output += "\n" + footer
-					}
-				}
-			}
 			// Finish recording any side effects even if the turn was cancelled in the tool batch.
 			saveCtx, stopSaving := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
 			err := journal.append(saveCtx, schema.Message{
@@ -618,6 +641,24 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}
 			if err != nil {
 				return finishErr(err)
+			}
+			if footer := formatTurnBudgetFooter(turnBudgetSignal{
+				startedAt:     turnStartedAt,
+				deadline:      turnDeadline,
+				steps:         steps,
+				epochSteps:    previousSteps + steps,
+				localMaxSteps: e.cfg.MaxStepsPerTurn,
+				budget:        budget,
+				reserve:       reserve,
+				usedSubagent:  batchIncludesSubagent(calls),
+			}); footer != "" {
+				if err := journal.append(runCtx, schema.Message{
+					Role:        schema.RoleUser,
+					TurnControl: true,
+					Blocks:      buildUserBlocks(footer, nil),
+				}); err != nil {
+					return finishErr(err)
+				}
 			}
 			continue
 		}

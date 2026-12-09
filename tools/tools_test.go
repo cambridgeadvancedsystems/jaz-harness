@@ -238,13 +238,16 @@ func TestUpdatePlanSanitizesPrefixesAndRejectsInvalidMarkdown(t *testing.T) {
 
 	validArgs := `{"explanation":"Progress","plan":[
 		{"step":"- Read inputs","status":"completed"},
-		{"step":"* Run tests","status":"in_progress"},
+		{"step":"*\tRun tests","status":"in_progress"},
 		{"step":"+ Build binary","status":"pending"},
 		{"step":"1. Inspect code","status":"pending"},
 		{"step":"12) Verify output","status":"pending"},
-		{"step":"  3.   Trimmed step  ","status":"pending"},
+		{"step":"  3.\t  Trimmed step  ","status":"pending"},
+		{"step":"- 1. Nested prefix","status":"pending"},
+		{"step":"-flag value","status":"pending"},
 		{"step":"1999 release notes","status":"pending"},
-		{"step":"3.14 approximation","status":"pending"}
+		{"step":"3.14 approximation","status":"pending"},
+		{"step":"` + strings.Repeat("界", 240) + `","status":"pending"}
 	]}`
 	if out, err := reg.Execute(ctx, tools.PlanTool, json.RawMessage(validArgs)); err != nil || out != "Plan updated" {
 		t.Fatalf("update_plan rejected valid sanitized steps: out=%q err=%v", out, err)
@@ -256,8 +259,11 @@ func TestUpdatePlanSanitizesPrefixesAndRejectsInvalidMarkdown(t *testing.T) {
 		"Inspect code",
 		"Verify output",
 		"Trimmed step",
+		"Nested prefix",
+		"-flag value",
 		"1999 release notes",
 		"3.14 approximation",
+		strings.Repeat("界", 240),
 	}
 	if len(captured.Plan) != len(want) {
 		t.Fatalf("got %d plan items, want %d: %+v", len(captured.Plan), len(want), captured.Plan)
@@ -271,19 +277,35 @@ func TestUpdatePlanSanitizesPrefixesAndRejectsInvalidMarkdown(t *testing.T) {
 	invalidSteps := []string{
 		"",
 		"   ",
+		"-",
 		"- ",
+		" - \t ",
+		"- - ",
+		"1.",
 		"1. ",
+		"2)",
 		"2) ",
+		"1. - 2) ",
 		"# Heading",
+		"#\tTab heading",
 		"## Subheading",
 		"- # Nested heading",
 		"#",
 		"```go",
+		"~~~go",
+		">",
 		"> blockquote",
+		">\ttab quote",
 		"| col1 | col2 |",
+		"line one\n",
+		"\nline one",
 		"line one\nline two",
-		"- line one\nline two",
+		"- line one\r\nline two",
+		"line one\u2028line two",
+		"line one\u2029line two",
 		strings.Repeat("x", 241),
+		strings.Repeat("界", 241),
+		strings.Repeat(" ", 600) + "padded",
 	}
 	for _, bad := range invalidSteps {
 		payload, _ := json.Marshal(map[string]any{

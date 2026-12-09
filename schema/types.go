@@ -157,6 +157,7 @@ type NativeEnvelope struct {
 type Message struct {
 	SampledThroughSeq int64           `json:"sampled_through_seq,omitempty"`
 	HistoryScope      string          `json:"history_scope,omitempty"`
+	TurnControl       bool            `json:"turn_control,omitempty"`
 	ID                string          `json:"id"`
 	Seq               int64           `json:"seq"`
 	TurnEpoch         int64           `json:"turn_epoch,omitempty"`
@@ -196,6 +197,7 @@ type ToolDef struct {
 	InputSchema  json.RawMessage `json:"input_schema"`
 	DeferLoading bool            `json:"defer_loading,omitempty"`
 	AlwaysLoad   bool            `json:"always_load,omitempty"`
+	SubagentSafe bool            `json:"subagent_safe,omitempty"`
 	ServerID     string          `json:"server_id,omitempty"`
 	PluginID     string          `json:"plugin_id,omitempty"`
 	Category     string          `json:"category,omitempty"`

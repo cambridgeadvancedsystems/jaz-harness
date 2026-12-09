@@ -168,7 +168,32 @@ func (w *WorkspaceToolset) RegisterInto(reg *Registry) {
 		if err != nil {
 			return "", err
 		}
-		return formatExecResult(prefix, res, w.outputLimit()), nil
+		outLimit := w.outputLimit()
+		errLimit := DefaultMaxStderrBytes
+		if outLimit/2 < errLimit {
+			errLimit = outLimit / 2
+		}
+		var b strings.Builder
+		b.WriteString(prefix)
+		if res.Running {
+			b.WriteString("running: true\n")
+			if res.ProcessID != "" {
+				fmt.Fprintf(&b, "process_id: %s\n", res.ProcessID)
+			}
+		} else {
+			fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
+		}
+		if res.Stdout != "" {
+			b.WriteString("stdout:\n")
+			b.WriteString(TruncateUTF8(res.Stdout, outLimit))
+			b.WriteByte('\n')
+		}
+		if res.Stderr != "" {
+			b.WriteString("stderr:\n")
+			b.WriteString(TruncateUTF8(res.Stderr, errLimit))
+			b.WriteByte('\n')
+		}
+		return b.String(), nil
 	})
 
 	reg.Register(schema.ToolDef{
@@ -250,32 +275,4 @@ func (w *WorkspaceToolset) RegisterInto(reg *Registry) {
 		ReadFileWithPrefix: w.ReadWorkspaceFileWithPrefix,
 		Category:           "workspace",
 	})
-}
-
-func formatExecResult(prefix string, res executor.ExecResult, outLimit int) string {
-	errLimit := DefaultMaxStderrBytes
-	if outLimit/2 < errLimit {
-		errLimit = outLimit / 2
-	}
-	var b strings.Builder
-	b.WriteString(prefix)
-	if res.Running {
-		b.WriteString("running: true\n")
-		if res.ProcessID != "" {
-			fmt.Fprintf(&b, "process_id: %s\n", res.ProcessID)
-		}
-	} else {
-		fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
-	}
-	if res.Stdout != "" {
-		b.WriteString("stdout:\n")
-		b.WriteString(TruncateUTF8(res.Stdout, outLimit))
-		b.WriteByte('\n')
-	}
-	if res.Stderr != "" {
-		b.WriteString("stderr:\n")
-		b.WriteString(TruncateUTF8(res.Stderr, errLimit))
-		b.WriteByte('\n')
-	}
-	return b.String()
 }

@@ -3,7 +3,6 @@ package anthropic
 import (
 	"bytes"
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
@@ -363,7 +362,10 @@ func mapThinkingBudget(effort string) int {
 	}
 }
 
-func mapOutputEffort(effort string) string {
+// mapOutputEffort maps canonical harness reasoning effort to Anthropic
+// output_config.effort. Models with native xhigh support (Claude 4.7+/5+)
+// receive "xhigh" directly; Claude 4.6 falls back from "xhigh" to "max".
+func mapOutputEffort(effort string, supportsXHigh bool) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "low":
 		return "low"
@@ -371,38 +373,150 @@ func mapOutputEffort(effort string) string {
 		return "medium"
 	case "high":
 		return "high"
-	case "xhigh", "max":
+	case "xhigh":
+		if supportsXHigh {
+			return "xhigh"
+		}
+		return "max"
+	case "max":
 		return "max"
 	default:
 		return ""
 	}
 }
 
-// supportsAdaptiveThinking reports whether model supports Anthropic's native
-// adaptive thinking and output_config.effort (Claude 4.6+ and Claude 5+/Fable 5+).
-func supportsAdaptiveThinking(model string) bool {
+type anthropicCaps struct {
+	adaptiveThinking        bool
+	supportsXHighEffort     bool
+	manualThinking          bool
+	interleavedThinkingBeta bool
+	forbidsSamplingParams   bool
+	rejectsForcedToolChoice bool
+	defaultMaxTokens        int
+	maxOutputTokensCap      int
+}
+
+func matchesModelPrefix(norm, prefix string) bool {
+	return norm == prefix || strings.HasPrefix(norm, prefix+"-") || strings.HasPrefix(norm, prefix+".")
+}
+
+func isDateAPIVersionAtLeast(version, cutoff string) bool {
+	return len(version) == 10 && version[4] == '-' && version[7] == '-' && version >= cutoff
+}
+
+// anthropicModelCapabilities resolves model and route (Direct/Vertex/Bedrock)
+// wire capabilities without applying undocumented thinking flags or unsafe
+// token caps to legacy or opaque model identifiers.
+func anthropicModelCapabilities(model string, mode Mode, apiVersion string) anthropicCaps {
 	norm := schema.NormalizeModelSlug(model)
 	if idx := strings.Index(norm, "@"); idx > 0 {
 		norm = norm[:idx]
 	}
-	if !strings.Contains(norm, "claude") && !strings.Contains(norm, "fable") {
-		return false
-	}
-	tokens := strings.FieldsFunc(norm, func(r rune) bool {
-		return r == '-' || r == '.' || r == '_'
-	})
-	for i, tok := range tokens {
-		major, err := strconv.Atoi(tok)
-		if err != nil || major < 1 || major >= 100 {
-			continue
+
+	var caps anthropicCaps
+	switch {
+	case matchesModelPrefix(norm, "claude-opus-5-5"),
+		matchesModelPrefix(norm, "claude-sonnet-5-5"),
+		matchesModelPrefix(norm, "claude-haiku-5-5"),
+		matchesModelPrefix(norm, "claude-fable-5"),
+		matchesModelPrefix(norm, "claude-mythos-5"):
+		caps = anthropicCaps{
+			adaptiveThinking:        true,
+			supportsXHighEffort:     true,
+			forbidsSamplingParams:   true,
+			rejectsForcedToolChoice: true,
+			defaultMaxTokens:        defaultMaxTokens,
+			maxOutputTokensCap:      128_000,
 		}
-		minor := 0
-		if i+1 < len(tokens) {
-			if m, merr := strconv.Atoi(tokens[i+1]); merr == nil && m >= 0 && m < 100 {
-				minor = m
-			}
+	case matchesModelPrefix(norm, "claude-opus-5"),
+		matchesModelPrefix(norm, "claude-sonnet-5"),
+		matchesModelPrefix(norm, "claude-haiku-5"):
+		caps = anthropicCaps{
+			adaptiveThinking:      true,
+			supportsXHighEffort:   true,
+			forbidsSamplingParams: true,
+			defaultMaxTokens:      defaultMaxTokens,
+			maxOutputTokensCap:    128_000,
 		}
-		return major > 4 || (major == 4 && minor >= 6)
+	case matchesModelPrefix(norm, "claude-opus-4-8"),
+		matchesModelPrefix(norm, "claude-sonnet-4-8"),
+		matchesModelPrefix(norm, "claude-opus-4-7"),
+		matchesModelPrefix(norm, "claude-sonnet-4-7"):
+		caps = anthropicCaps{
+			adaptiveThinking:      true,
+			supportsXHighEffort:   true,
+			forbidsSamplingParams: true,
+			defaultMaxTokens:      defaultMaxTokens,
+			maxOutputTokensCap:    128_000,
+		}
+	case matchesModelPrefix(norm, "claude-opus-4-6"):
+		caps = anthropicCaps{
+			adaptiveThinking:   true,
+			defaultMaxTokens:   defaultMaxTokens,
+			maxOutputTokensCap: 128_000,
+		}
+	case matchesModelPrefix(norm, "claude-sonnet-4-6"):
+		maxCap := 128_000
+		defMax := defaultMaxTokens
+		if mode == ModeBedrock {
+			maxCap = 64_000
+			defMax = 64_000
+		}
+		caps = anthropicCaps{
+			adaptiveThinking:   true,
+			defaultMaxTokens:   defMax,
+			maxOutputTokensCap: maxCap,
+		}
+	case matchesModelPrefix(norm, "claude-haiku-4-6"):
+		caps = anthropicCaps{
+			adaptiveThinking:   true,
+			defaultMaxTokens:   64_000,
+			maxOutputTokensCap: 64_000,
+		}
+	case matchesModelPrefix(norm, "claude-opus-4-5"),
+		matchesModelPrefix(norm, "claude-opus-4-1"),
+		matchesModelPrefix(norm, "claude-opus-4-0"),
+		matchesModelPrefix(norm, "claude-opus-4"):
+		caps = anthropicCaps{
+			manualThinking:          true,
+			interleavedThinkingBeta: true,
+			defaultMaxTokens:        legacyDefaultMaxTokens,
+			maxOutputTokensCap:      32_000,
+		}
+	case matchesModelPrefix(norm, "claude-sonnet-4-5"),
+		matchesModelPrefix(norm, "claude-sonnet-4-0"),
+		matchesModelPrefix(norm, "claude-sonnet-4"),
+		matchesModelPrefix(norm, "claude-haiku-4-5"):
+		caps = anthropicCaps{
+			manualThinking:          true,
+			interleavedThinkingBeta: true,
+			defaultMaxTokens:        legacyDefaultMaxTokens,
+			maxOutputTokensCap:      64_000,
+		}
+	case matchesModelPrefix(norm, "claude-3-7-sonnet"):
+		caps = anthropicCaps{
+			manualThinking:          true,
+			interleavedThinkingBeta: mode != ModeBedrock,
+			defaultMaxTokens:        legacyDefaultMaxTokens,
+			maxOutputTokensCap:      64_000,
+		}
+	case matchesModelPrefix(norm, "claude-3-5-sonnet"),
+		matchesModelPrefix(norm, "claude-3-5-haiku"),
+		matchesModelPrefix(norm, "claude-3-opus"),
+		matchesModelPrefix(norm, "claude-3-sonnet"),
+		matchesModelPrefix(norm, "claude-3-haiku"):
+		caps = anthropicCaps{
+			defaultMaxTokens:   8_192,
+			maxOutputTokensCap: 8_192,
+		}
+	default:
+		caps = anthropicCaps{
+			defaultMaxTokens: legacyDefaultMaxTokens,
+		}
 	}
-	return false
+
+	if isDateAPIVersionAtLeast(apiVersion, "2026-10-21") {
+		caps.forbidsSamplingParams = true
+	}
+	return caps
 }

@@ -31,6 +31,18 @@ func IsPlanUpdate(name string, args json.RawMessage) bool {
 	return name == PlanTool
 }
 
+// IsSubagentCall reports whether a direct or gateway call invokes a subagent.
+func IsSubagentCall(name string, args json.RawMessage) bool {
+	if name == "call_tool" {
+		var call gatewayCall
+		if json.Unmarshal(args, &call) == nil {
+			return call.Name == SubagentTool || call.Name == "subagent"
+		}
+		return false
+	}
+	return name == SubagentTool || name == "subagent"
+}
+
 type RunControl struct {
 	UpdatePlan     func(context.Context, schema.PlanUpdate) error
 	InvokeSubagent func(context.Context, SubagentRequest) (Result, error)
@@ -94,11 +106,10 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	active := false
 	for i, step := range args.Plan {
-		rawStep := strings.TrimSpace(step.Step)
-		if strings.ContainsAny(rawStep, "\r\n") {
+		if utf8.RuneCountInString(step.Step) > maxRawPlanStepRunes || hasVerticalSeparator(step.Step) {
 			return "", fmt.Errorf("plan step %d must be a plain-text line of 1–240 characters", i+1)
 		}
-		content := sanitizePlanStep(rawStep)
+		content := sanitizePlanStep(step.Step)
 		if !plainPlanStep(content) {
 			return "", fmt.Errorf("plan step %d must be a plain-text line of 1–240 characters", i+1)
 		}
@@ -124,40 +135,73 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 	return "Plan updated", nil
 }
 
-func sanitizePlanStep(raw string) string {
-	text := strings.TrimSpace(raw)
-	for {
-		next := stripPlanStepPrefix(text)
-		if next == text {
-			return text
+const maxRawPlanStepRunes = 512
+
+func hasVerticalSeparator(s string) bool {
+	for _, r := range s {
+		switch r {
+		case '\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029':
+			return true
 		}
-		text = strings.TrimSpace(next)
 	}
+	return false
 }
 
-func stripPlanStepPrefix(text string) string {
-	for _, prefix := range []string{"- ", "* ", "+ "} {
-		if strings.HasPrefix(text, prefix) {
-			return strings.TrimPrefix(text, prefix)
+func isHorizontalSpace(r rune) bool {
+	return r == ' ' || r == '\t'
+}
+
+func sanitizePlanStep(raw string) string {
+	text := strings.TrimLeftFunc(raw, isHorizontalSpace)
+	for {
+		next, stripped := stripPlanStepPrefix(text)
+		if !stripped {
+			break
+		}
+		text = strings.TrimLeftFunc(next, isHorizontalSpace)
+	}
+	return strings.TrimFunc(text, isHorizontalSpace)
+}
+
+func stripPlanStepPrefix(text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	if first := text[0]; first == '-' || first == '*' || first == '+' {
+		rest := text[1:]
+		if rest == "" {
+			return "", true
+		}
+		r, _ := utf8.DecodeRuneInString(rest)
+		if isHorizontalSpace(r) {
+			return rest, true
 		}
 	}
-	rest := strings.TrimLeft(text, "0123456789")
-	if rest != text {
-		if strings.HasPrefix(rest, ". ") {
-			return strings.TrimPrefix(rest, ". ")
+	digitsEnd := 0
+	for digitsEnd < len(text) && text[digitsEnd] >= '0' && text[digitsEnd] <= '9' {
+		digitsEnd++
+	}
+	if digitsEnd > 0 && digitsEnd < len(text) && (text[digitsEnd] == '.' || text[digitsEnd] == ')') {
+		rest := text[digitsEnd+1:]
+		if rest == "" {
+			return "", true
 		}
-		if strings.HasPrefix(rest, ") ") {
-			return strings.TrimPrefix(rest, ") ")
+		r, _ := utf8.DecodeRuneInString(rest)
+		if isHorizontalSpace(r) {
+			return rest, true
 		}
 	}
-	return text
+	return text, false
 }
 
 func plainPlanStep(text string) bool {
-	if text == "" || utf8.RuneCountInString(text) > 240 || strings.ContainsAny(text, "\r\n") || text == "#" {
+	if text == "" || utf8.RuneCountInString(text) > 240 || hasVerticalSeparator(text) {
 		return false
 	}
-	for _, prefix := range []string{"# ", "##", "> ", "```", "|"} {
+	if text == "#" || text == ">" {
+		return false
+	}
+	for _, prefix := range []string{"# ", "#\t", "##", "> ", ">\t", "```", "~~~", "|"} {
 		if strings.HasPrefix(text, prefix) {
 			return false
 		}

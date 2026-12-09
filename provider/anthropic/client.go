@@ -28,9 +28,10 @@ const (
 	BetaWebFetch         = "web-fetch-2025-09-10"
 	BetaAdvancedToolUse  = "advanced-tool-use-2025-11-20"
 	BetaCompaction       = "compact-2026-01-12"
-	BetaInterleavedThink = "interleaved-thinking-2025-05-14"
-	defaultMaxTokens     = 65536
-	maxCacheBreakpoints  = 4
+	BetaInterleavedThink   = "interleaved-thinking-2025-05-14"
+	defaultMaxTokens       = 65536
+	legacyDefaultMaxTokens = 16384
+	maxCacheBreakpoints    = 4
 )
 
 type Mode string
@@ -171,31 +172,57 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		applyConversationCacheBreakpoints(messages, remaining, req.PriorCacheThroughSeq)
 	}
 
+	caps := anthropicModelCapabilities(req.Model, c.cfg.Mode, c.cfg.APIVersion)
+
 	maxTokens := req.MaxOutputTokens
 	if maxTokens <= 0 {
-		maxTokens = defaultMaxTokens
+		maxTokens = caps.defaultMaxTokens
+		if maxTokens <= 0 {
+			maxTokens = legacyDefaultMaxTokens
+		}
+	}
+	if caps.maxOutputTokensCap > 0 && maxTokens > caps.maxOutputTokensCap {
+		maxTokens = caps.maxOutputTokensCap
 	}
 
 	forcedTool := req.ToolChoice != nil && (req.ToolChoice.Mode == "required" || req.ToolChoice.Mode == "tool")
-	adaptiveModel := supportsAdaptiveThinking(req.Model)
+	if forcedTool && caps.rejectsForcedToolChoice {
+		return nil, nil, fmt.Errorf("anthropic: model %q does not support forced tool_choice (%s)", req.Model, req.ToolChoice.Mode)
+	}
+
 	outputEffort := ""
 	thinkingBudget := 0
 	thinkingEnabled := false
-	if adaptiveModel {
-		outputEffort = mapOutputEffort(req.ReasoningEffort)
+	if caps.adaptiveThinking {
+		outputEffort = mapOutputEffort(req.ReasoningEffort, caps.supportsXHighEffort)
 		if outputEffort != "" && !forcedTool {
 			thinkingEnabled = true
 		}
-	} else {
+	} else if caps.manualThinking {
 		thinkingBudget = mapThinkingBudget(req.ReasoningEffort)
 		if forcedTool {
 			thinkingBudget = 0
 		}
 		if thinkingBudget > 0 {
-			thinkingEnabled = true
-			addBeta(BetaInterleavedThink)
 			if maxTokens <= thinkingBudget {
-				maxTokens = thinkingBudget + 8192
+				needed := thinkingBudget + 8192
+				if caps.maxOutputTokensCap > 0 && needed > caps.maxOutputTokensCap {
+					needed = caps.maxOutputTokensCap
+				}
+				if needed > maxTokens {
+					maxTokens = needed
+				}
+			}
+			if thinkingBudget >= maxTokens {
+				thinkingBudget = maxTokens - 1024
+			}
+			if thinkingBudget >= 1024 {
+				thinkingEnabled = true
+				if caps.interleavedThinkingBeta {
+					addBeta(BetaInterleavedThink)
+				}
+			} else {
+				thinkingBudget = 0
 			}
 		}
 	}
@@ -235,7 +262,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		out["tool_choice"] = tc
 	}
 	if thinkingEnabled {
-		if adaptiveModel {
+		if caps.adaptiveThinking {
 			out["thinking"] = map[string]any{
 				"type": "adaptive",
 			}
@@ -245,7 +272,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 				"budget_tokens": thinkingBudget,
 			}
 		}
-	} else {
+	} else if !caps.forbidsSamplingParams {
 		if req.Temperature != nil {
 			out["temperature"] = *req.Temperature
 		}
@@ -253,7 +280,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 			out["top_p"] = *req.TopP
 		}
 	}
-	if adaptiveModel && outputEffort != "" {
+	if caps.adaptiveThinking && outputEffort != "" {
 		out["output_config"] = map[string]any{
 			"effort": outputEffort,
 		}

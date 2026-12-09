@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
 )
 
 const (
@@ -18,6 +19,7 @@ type turnBudgetSignal struct {
 	startedAt     time.Time
 	deadline      time.Time
 	steps         int
+	epochSteps    int
 	localMaxSteps int
 	budget        *turnBudget
 	reserve       int64
@@ -32,6 +34,7 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 
 	var attrs []string
 	timeUrgent := false
+	timeExpired := false
 	if !sig.deadline.IsZero() {
 		started := sig.startedAt
 		if started.IsZero() {
@@ -42,10 +45,14 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 		total := sig.deadline.Sub(started)
 
 		includeTime := false
-		if remaining <= turnDeadlineWarnRemaining || (total > 0 && elapsed*2 >= total) {
+		if !now.Before(sig.deadline) {
 			includeTime = true
 			timeUrgent = true
-		} else if sig.usedSubagent || (sig.steps > 0 && sig.steps%turnDeadlinePeriodicSteps == 0) {
+			timeExpired = true
+		} else if remaining <= turnDeadlineWarnRemaining || (total > 0 && elapsed*2 >= total) {
+			includeTime = true
+			timeUrgent = true
+		} else if sig.usedSubagent || (sig.epochSteps > 0 && sig.epochSteps%turnDeadlinePeriodicSteps == 0) {
 			includeTime = true
 		}
 		if includeTime {
@@ -57,17 +64,24 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 	}
 
 	stepUrgent := false
-	effRemaining, effMax := effectiveStepBudget(sig.steps, sig.localMaxSteps, sig.budget, sig.reserve)
+	effRemaining, effMax, sharedConstrained := effectiveStepBudget(sig.steps, sig.localMaxSteps, sig.budget, sig.reserve)
 	if effMax > 0 {
 		threshold := max(3, effMax/4)
 		if effRemaining <= threshold {
 			stepUrgent = true
-			stepsUsed := max(effMax-effRemaining, 0)
-			attrs = append(attrs,
-				fmt.Sprintf("steps_used=%q", fmt.Sprintf("%d", stepsUsed)),
-				fmt.Sprintf("steps_remaining=%q", fmt.Sprintf("%d", effRemaining)),
-				fmt.Sprintf("max_steps=%q", fmt.Sprintf("%d", effMax)),
-			)
+			if sharedConstrained {
+				attrs = append(attrs,
+					fmt.Sprintf("shared_steps_remaining=%q", fmt.Sprintf("%d", effRemaining)),
+					fmt.Sprintf("shared_max_steps=%q", fmt.Sprintf("%d", effMax)),
+				)
+			} else {
+				stepsUsed := max(effMax-effRemaining, 0)
+				attrs = append(attrs,
+					fmt.Sprintf("steps_used=%q", fmt.Sprintf("%d", stepsUsed)),
+					fmt.Sprintf("steps_remaining=%q", fmt.Sprintf("%d", effRemaining)),
+					fmt.Sprintf("max_steps=%q", fmt.Sprintf("%d", effMax)),
+				)
+			}
 		}
 	}
 
@@ -77,6 +91,10 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 
 	var note string
 	switch {
+	case timeExpired && stepUrgent:
+		note = "Turn deadline has expired and step budget is running low; wrap up immediately and present your final response."
+	case timeExpired:
+		note = "Turn deadline has expired; wrap up immediately and present your final response."
 	case timeUrgent && stepUrgent:
 		note = "Turn time and step budget are running low; wrap up and present your final response."
 	case timeUrgent:
@@ -89,7 +107,7 @@ func formatTurnBudgetFooter(sig turnBudgetSignal) string {
 	return fmt.Sprintf("<turn_budget %s>%s</turn_budget>", strings.Join(attrs, " "), note)
 }
 
-func effectiveStepBudget(steps, localMax int, budget *turnBudget, reserve int64) (remaining, maxSteps int) {
+func effectiveStepBudget(steps, localMax int, budget *turnBudget, reserve int64) (remaining, maxSteps int, sharedConstrained bool) {
 	if localMax > 0 {
 		remaining = max(localMax-steps, 0)
 		maxSteps = localMax
@@ -99,9 +117,20 @@ func effectiveStepBudget(steps, localMax int, budget *turnBudget, reserve int64)
 		if maxSteps == 0 || sharedRem < remaining {
 			remaining = sharedRem
 			maxSteps = budget.maxSteps
+			sharedConstrained = true
 		}
 	}
-	return remaining, maxSteps
+	return remaining, maxSteps, sharedConstrained
+}
+
+func canAcquireNextStep(steps, localMax int, budget *turnBudget, reserve int64) bool {
+	if localMax > 0 && steps >= localMax {
+		return false
+	}
+	if budget != nil && budget.maxSteps > 0 && budget.steps.Load() <= reserve {
+		return false
+	}
+	return true
 }
 
 func formatCompactDuration(d time.Duration) string {
@@ -116,7 +145,7 @@ func formatCompactDuration(d time.Duration) string {
 
 func batchIncludesSubagent(calls []schema.ContentBlock) bool {
 	for _, call := range calls {
-		if call.Name == "invoke_subagent" || call.Name == "subagent" {
+		if tools.IsSubagentCall(call.Name, call.Arguments) {
 			return true
 		}
 	}

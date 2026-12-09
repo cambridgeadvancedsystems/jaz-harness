@@ -295,7 +295,7 @@ func TestVertexContinuationReplaysOneOrderedModelTurn(t *testing.T) {
 func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T) {
 	t.Run("single_text_continuation_completes", func(t *testing.T) {
 		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Part 1 ")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Part 1 ")}},
 			{StopReason: "end_turn", Blocks: []schema.ContentBlock{modelText("Part 2")}},
 		}}
 		e, th := codingEngine(t, p, nil, 0)
@@ -303,10 +303,12 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		if err != nil || res.Status != "completed" || res.Steps != 2 || res.AssistantText != "Part 1 Part 2" {
 			t.Fatalf("single continuation = %+v, %v", res, err)
 		}
-		if len(p.calls) != 2 || len(p.calls[1].Messages) != 3 || p.calls[1].Messages[2].Role != schema.RoleUser {
-			t.Fatalf("continuation did not append user resume message cleanly: %+v", p.calls[1].Messages)
+		if len(p.calls) != 2 {
+			t.Fatalf("got %d provider calls, want 2", len(p.calls))
 		}
-		// Earlier prompt and first assistant message must remain untouched for KV-cache stability.
+		if len(p.calls[1].Messages) != 3 || p.calls[1].Messages[2].Role != schema.RoleUser || !p.calls[1].Messages[2].TurnControl {
+			t.Fatalf("continuation did not append TurnControl resume message cleanly: %+v", p.calls[1].Messages)
+		}
 		if p.calls[1].Messages[0].Blocks[0].Text != "Write a long answer" || p.calls[1].Messages[1].Blocks[0].Text != "Part 1 " {
 			t.Fatalf("continuation mutated prior messages: %+v", p.calls[1].Messages)
 		}
@@ -314,8 +316,8 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 
 	t.Run("two_text_continuations_complete", func(t *testing.T) {
 		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("A ")}},
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("B ")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("A ")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("B ")}},
 			{StopReason: "end_turn", Blocks: []schema.ContentBlock{modelText("C")}},
 		}}
 		e, th := codingEngine(t, p, nil, 0)
@@ -327,9 +329,9 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 
 	t.Run("continuation_limit_exhausted_fails", func(t *testing.T) {
 		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("1 ")}},
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("2 ")}},
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("3")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("1 ")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("2 ")}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("3")}},
 		}}
 		e, th := codingEngine(t, p, nil, 0)
 		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Endless"})
@@ -338,7 +340,7 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		}
 	})
 
-	t.Run("truncated_tool_call_fails_without_continuation", func(t *testing.T) {
+	t.Run("truncated_tool_call_and_hosted_activity_fail_without_continuation", func(t *testing.T) {
 		called := false
 		reg := tools.NewRegistry(nil, nil)
 		reg.Register(schema.ToolDef{Name: "danger"}, func(context.Context, json.RawMessage) (string, error) {
@@ -346,12 +348,111 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 			return "ran", nil
 		})
 		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
-			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Partial"), modelTool("t1", "danger", `{}`)}},
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Partial"), modelTool("t1", "danger", `{}`)}},
 		}}
 		e, th := codingEngine(t, p, reg, 0)
 		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Run tool"})
 		if err == nil || res.Status != "failed" || res.Steps != 1 || called {
 			t.Fatalf("truncated tool call should fail immediately without running tool: res=%+v err=%v called=%v", res, err, called)
+		}
+
+		// Hosted tool activity on a truncated response also fails closed without retrying.
+		pHosted := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{
+				{Type: schema.BlockHostedToolCall, CallID: "srv_1", Name: "web_search"},
+				modelText("Partial after hosted"),
+			}},
+		}}
+		eh, thh := codingEngine(t, pHosted, nil, 0)
+		resh, errh := eh.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thh.ID, Prompt: "Search"})
+		if errh == nil || resh.Status != "failed" || resh.Steps != 1 {
+			t.Fatalf("truncated hosted tool response should fail closed: res=%+v err=%v", resh, errh)
+		}
+	})
+
+	t.Run("no_dangling_continuation_when_step_budget_exhausted", func(t *testing.T) {
+		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", IncompleteReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Only step")}},
+		}}
+		e, th := codingEngine(t, p, nil, 1)
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Tight budget"})
+		if err == nil || res.Status != "failed" || !strings.Contains(err.Error(), "truncated") {
+			t.Fatalf("expected truncation failure on exhausted step budget: res=%+v err=%v", res, err)
+		}
+		msgs, merr := e.Store().ListMessages(t.Context(), th.ID, 0)
+		if merr != nil || len(msgs) != 2 {
+			t.Fatalf("dangling synthetic continuation appended on exhausted budget: %+v (%v)", msgs, merr)
+		}
+	})
+
+	t.Run("continuation_limit_persists_across_yield_resume_and_tool_rounds", func(t *testing.T) {
+		p := &scriptedProvider{id: "openai", wireFormat: "openai_responses", responses: []provider.Response{
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("t1 ")}},
+			{StopReason: "completed", Blocks: []schema.ContentBlock{modelTool("c1", "noop", `{}`)}},
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("t2 ")}},
+			{StopReason: "max_output_tokens", IncompleteReason: "max_output_tokens", Blocks: []schema.ContentBlock{modelText("t3")}},
+		}}
+		reg := tools.NewRegistry(nil, nil)
+		reg.Register(schema.ToolDef{Name: "noop", AlwaysLoad: true}, func(context.Context, json.RawMessage) (string, error) {
+			return "ok", nil
+		})
+		e, th := codingEngine(t, p, reg, 0)
+		yield, err := e.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID:    th.ID,
+			Prompt:      "Start",
+			ShouldYield: func() bool { return true },
+		})
+		if err != nil || yield.Continuation == nil || yield.Continuation.TruncationContinuations != 1 {
+			t.Fatalf("expected yield with TruncationContinuations=1: %+v, %v", yield, err)
+		}
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID: th.ID,
+			Resume:   yield.Continuation,
+		})
+		if err == nil || res.Status != "failed" || !strings.Contains(err.Error(), "truncated") || len(p.calls) != 4 {
+			t.Fatalf("expected turn-wide continuation limit across yield+tool rounds: res=%+v err=%v calls=%d", res, err, len(p.calls))
+		}
+	})
+
+	t.Run("real_sse_incomplete_reasons_stream_only_tool_and_terminal_only_text", func(t *testing.T) {
+		// 1. content_filter incomplete fails closed (never auto-continues).
+		srvFilter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeEvents(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"filtered"}]}]}}`)
+		}))
+		defer srvFilter.Close()
+		ef, thf := openAIHarness(t, store.NewMemoryStore(), srvFilter, harness.Config{}, nil)
+		if res, err := ef.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thf.ID, Prompt: "hi"}); err == nil || res.Steps != 1 {
+			t.Fatalf("content_filter must fail closed on step 1: res=%+v err=%v", res, err)
+		}
+
+		// 2. Unfinished stream-only function_call (absent from terminal output) sets HasToolActivity and fails closed.
+		srvStreamTool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeEvents(w,
+				`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_1","call_id":"call_1","delta":"{\"q\":"}`,
+				`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"starting tool"}]}]}}`,
+			)
+		}))
+		defer srvStreamTool.Close()
+		es, ths := openAIHarness(t, store.NewMemoryStore(), srvStreamTool, harness.Config{}, nil)
+		if res, err := es.RunTurn(t.Context(), harness.TurnRequest{ThreadID: ths.ID, Prompt: "hi"}); err == nil || res.Steps != 1 {
+			t.Fatalf("stream-only unfinished tool call must fail closed: res=%+v err=%v", res, err)
+		}
+
+		// 3. Explicit max_output_tokens with terminal-only output_text (no deltas) auto-continues and populates AssistantText.
+		var calls atomic.Int32
+		srvCont := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				writeEvents(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Terminal 1 "}]}]}}`)
+				return
+			}
+			writeEvents(w, `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Terminal 2"}]}]}}`)
+		}))
+		defer srvCont.Close()
+		ec, thc := openAIHarness(t, store.NewMemoryStore(), srvCont, harness.Config{}, nil)
+		res, err := ec.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thc.ID, Prompt: "hi"})
+		if err != nil || res.Status != "completed" || res.Steps != 2 || res.AssistantText != "Terminal 1 Terminal 2" {
+			t.Fatalf("terminal-only SSE continuation = %+v, %v", res, err)
 		}
 	})
 }

@@ -1,10 +1,17 @@
 package anthropic
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
@@ -23,27 +30,43 @@ func TestAdaptiveThinkingAndOutputConfigEffort(t *testing.T) {
 		"claude-sonnet-5-5",
 		"claude-fable-5",
 		"us.anthropic.claude-opus-4-6-v1:0",
+		"ap.anthropic.claude-sonnet-4-6-v1:0",
+		"apac.anthropic.claude-opus-4-6-v1:0",
 		"claude-sonnet-4-6@20260217",
 	}
 	for _, model := range adaptiveModels {
-		if !supportsAdaptiveThinking(model) {
-			t.Fatalf("expected supportsAdaptiveThinking(%q) = true", model)
+		caps := anthropicModelCapabilities(model, ModeDirect, DefaultAPIVersion)
+		if !caps.adaptiveThinking {
+			t.Fatalf("expected adaptiveThinking(%q) = true", model)
 		}
 	}
 
-	legacyModels := []string{
+	legacyManualModels := []string{
 		"claude-opus-4-5",
 		"claude-sonnet-4-5",
 		"claude-haiku-4-5",
 		"claude-opus-4-1",
 		"claude-opus-4-20250514",
+		"claude-sonnet-4-20250514",
 		"claude-3-7-sonnet-20250219",
-		"claude-3-5-sonnet-20241022",
 		"us.anthropic.claude-sonnet-4-5-v1:0",
 	}
-	for _, model := range legacyModels {
-		if supportsAdaptiveThinking(model) {
-			t.Fatalf("expected supportsAdaptiveThinking(%q) = false", model)
+	for _, model := range legacyManualModels {
+		caps := anthropicModelCapabilities(model, ModeDirect, DefaultAPIVersion)
+		if caps.adaptiveThinking || !caps.manualThinking {
+			t.Fatalf("expected manual-only thinking for %q, got %+v", model, caps)
+		}
+	}
+
+	nonThinkingModels := []string{
+		"claude-3-5-sonnet-20241022",
+		"claude-3-5-haiku-20241022",
+		"opaque-custom-model-id",
+	}
+	for _, model := range nonThinkingModels {
+		caps := anthropicModelCapabilities(model, ModeDirect, DefaultAPIVersion)
+		if caps.adaptiveThinking || caps.manualThinking {
+			t.Fatalf("expected no automatic thinking for %q, got %+v", model, caps)
 		}
 	}
 
@@ -95,10 +118,29 @@ func TestAdaptiveThinkingAndOutputConfigEffort(t *testing.T) {
 		})
 	}
 
-	t.Run("adaptive_forced_tool_disables_thinking", func(t *testing.T) {
-		for _, mode := range []string{"required", "tool"} {
-			tc := &schema.ToolChoice{Mode: mode, Name: "lookup"}
-			wire, betas, err := client.buildRequestBody(provider.Request{
+	t.Run("sampling_params_gated_by_model_and_api_version", func(t *testing.T) {
+		// Claude 4.6 allows temperature when thinking is disabled.
+		wire46, _, err := client.buildRequestBody(provider.Request{
+			Model:       "claude-opus-4-6",
+			Temperature: &temp,
+			Messages:    []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p46 map[string]any
+		_ = json.Unmarshal(wire46, &p46)
+		if _, ok := p46["temperature"]; !ok {
+			t.Fatalf("expected temperature on claude-opus-4-6 with thinking off: %#v", p46)
+		}
+
+		// Claude 4.7+ forbids temperature/top_p even when thinking is off or tool_choice is forced.
+		for _, mode := range []string{"", "required", "tool"} {
+			var tc *schema.ToolChoice
+			if mode != "" {
+				tc = &schema.ToolChoice{Mode: mode, Name: "lookup"}
+			}
+			wire47, betas, err := client.buildRequestBody(provider.Request{
 				Model:           "claude-opus-4-7",
 				ReasoningEffort: "high",
 				Temperature:     &temp,
@@ -110,22 +152,54 @@ func TestAdaptiveThinkingAndOutputConfigEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			if slices.Contains(betas, BetaInterleavedThink) {
-				t.Fatalf("unexpected interleaved beta on forced tool: %v", betas)
+				t.Fatalf("unexpected interleaved beta: %v", betas)
 			}
 			var payload map[string]any
-			if err := json.Unmarshal(wire, &payload); err != nil {
-				t.Fatal(err)
+			_ = json.Unmarshal(wire47, &payload)
+			if _, hasTemp := payload["temperature"]; hasTemp {
+				t.Fatalf("claude-opus-4-7 must never send temperature (mode=%q): %#v", mode, payload)
 			}
-			if _, hasThinking := payload["thinking"]; hasThinking {
-				t.Fatalf("forced tool mode %q must disable thinking: %#v", mode, payload["thinking"])
+			if mode != "" {
+				if _, hasThinking := payload["thinking"]; hasThinking {
+					t.Fatalf("forced tool mode %q must disable thinking: %#v", mode, payload["thinking"])
+				}
 			}
-			if _, hasTemp := payload["temperature"]; !hasTemp {
-				t.Fatalf("temperature should be allowed when thinking is disabled")
+		}
+
+		// API version >= 2026-10-21 forbids sampling params even on 4.6.
+		futureClient := New(Config{APIVersion: "2026-10-21"})
+		wireFuture, _, err := futureClient.buildRequestBody(provider.Request{
+			Model:       "claude-opus-4-6",
+			Temperature: &temp,
+			Messages:    []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pf map[string]any
+		_ = json.Unmarshal(wireFuture, &pf)
+		if _, hasTemp := pf["temperature"]; hasTemp {
+			t.Fatalf("api version 2026-10-21 must omit temperature: %#v", pf)
+		}
+	})
+
+	t.Run("claude_5_5_rejects_forced_tool_choice_locally", func(t *testing.T) {
+		for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5"} {
+			for _, mode := range []string{"required", "tool"} {
+				_, _, err := client.buildRequestBody(provider.Request{
+					Model:      model,
+					ToolChoice: &schema.ToolChoice{Mode: mode, Name: "lookup"},
+					Tools:      []schema.ToolDef{{Name: "lookup"}},
+					Messages:   []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+				})
+				if err == nil || !strings.Contains(err.Error(), "forced tool_choice") {
+					t.Fatalf("expected local error for %s with tool_choice=%s, got %v", model, mode, err)
+				}
 			}
 		}
 	})
 
-	t.Run("legacy_keeps_budget_tokens_and_interleaved_beta", func(t *testing.T) {
+	t.Run("legacy_keeps_budget_tokens_and_clamps_to_model_cap", func(t *testing.T) {
 		wire, betas, err := client.buildRequestBody(provider.Request{
 			Model:           "claude-sonnet-4-5",
 			ReasoningEffort: "high",
@@ -138,9 +212,7 @@ func TestAdaptiveThinkingAndOutputConfigEffort(t *testing.T) {
 			t.Fatalf("legacy thinking must include %s beta: %v", BetaInterleavedThink, betas)
 		}
 		var payload map[string]any
-		if err := json.Unmarshal(wire, &payload); err != nil {
-			t.Fatal(err)
-		}
+		_ = json.Unmarshal(wire, &payload)
 		thinking, ok := payload["thinking"].(map[string]any)
 		if !ok || thinking["type"] != "enabled" || int(thinking["budget_tokens"].(float64)) != 16000 {
 			t.Fatalf("legacy thinking = %#v", payload["thinking"])
@@ -148,18 +220,187 @@ func TestAdaptiveThinkingAndOutputConfigEffort(t *testing.T) {
 		if _, hasOC := payload["output_config"]; hasOC {
 			t.Fatalf("legacy model must not send output_config: %#v", payload["output_config"])
 		}
+
+		// Opus 4.1 has 32k max output cap: xhigh (32000 budget) must not inflate max_tokens past 32000.
+		wire41, _, err := client.buildRequestBody(provider.Request{
+			Model:           "claude-opus-4-1",
+			ReasoningEffort: "xhigh",
+			Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p41 map[string]any
+		_ = json.Unmarshal(wire41, &p41)
+		maxTok := int(p41["max_tokens"].(float64))
+		bTok := int(p41["thinking"].(map[string]any)["budget_tokens"].(float64))
+		if maxTok > 32_000 || bTok >= maxTok {
+			t.Fatalf("opus-4-1 cap violated: max_tokens=%d budget_tokens=%d", maxTok, bTok)
+		}
+
+		// Bedrock Claude 3.7 does not send interleaved-thinking beta.
+		bedrockClient := New(Config{Mode: ModeBedrock})
+		_, b37Betas, err := bedrockClient.buildRequestBody(provider.Request{
+			Model:           "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+			ReasoningEffort: "medium",
+			Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(b37Betas, BetaInterleavedThink) {
+			t.Fatalf("bedrock claude-3-7 must not send interleaved beta: %v", b37Betas)
+		}
 	})
 
-	t.Run("unknown_model_fallback_max_output_tokens", func(t *testing.T) {
-		for _, pair := range [][2]string{
-			{"anthropic", "claude-unknown-future-9"},
-			{"openai", "gpt-unknown-future-9"},
-			{"meta", "llama-unknown-future-9"},
+	t.Run("native_xhigh_on_4_7_plus_and_fallback_to_max_on_4_6", func(t *testing.T) {
+		for _, tc := range []struct {
+			model string
+			want  string
+		}{
+			{"claude-opus-4-6", "max"},
+			{"claude-sonnet-4-6", "max"},
+			{"claude-opus-4-7", "xhigh"},
+			{"claude-opus-4-8", "xhigh"},
+			{"claude-opus-5-5", "xhigh"},
+			{"claude-fable-5", "xhigh"},
 		} {
-			spec := schema.LookupModel(pair[0], pair[1])
-			if spec.MaxOutputTokens != 65_536 {
-				t.Fatalf("LookupModel(%q, %q).MaxOutputTokens = %d, want 65536", pair[0], pair[1], spec.MaxOutputTokens)
+			wire, _, err := client.buildRequestBody(provider.Request{
+				Model:           tc.model,
+				ReasoningEffort: "xhigh",
+				Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+			})
+			if err != nil {
+				t.Fatalf("%s: %v", tc.model, err)
 			}
+			var payload map[string]any
+			_ = json.Unmarshal(wire, &payload)
+			oc, _ := payload["output_config"].(map[string]any)
+			if oc["effort"] != tc.want {
+				t.Fatalf("%s xhigh output_config.effort = %v, want %q", tc.model, oc["effort"], tc.want)
+			}
+		}
+	})
+
+	t.Run("model_spec_caps_and_fallbacks", func(t *testing.T) {
+		cases := []struct {
+			provider string
+			model    string
+			want     int
+		}{
+			{"openai", "gpt-4.1", 32_768},
+			{"openai", "gpt-4o", 16_384},
+			{"anthropic", "claude-3-5-sonnet-20241022", 8_192},
+			{"bedrock_anthropic", "ap.anthropic.claude-sonnet-4-6-v1:0", 128_000},
+			{"anthropic", "claude-unknown-future-9", 16_384},
+			{"openai", "gpt-unknown-future-9", 16_384},
+			{"meta", "llama-unknown-future-9", 16_384},
+			{"openaicompat", "custom-compat-model", 16_384},
+		}
+		for _, tc := range cases {
+			spec := schema.LookupModel(tc.provider, tc.model)
+			if spec.MaxOutputTokens != tc.want {
+				t.Fatalf("LookupModel(%q, %q).MaxOutputTokens = %d, want %d", tc.provider, tc.model, spec.MaxOutputTokens, tc.want)
+			}
+		}
+	})
+}
+
+func TestAnthropicAdaptiveThinkingHTTPDirectVertexBedrock(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		var bodyStr, betaHdr, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			bodyStr = string(raw)
+			betaHdr = r.Header.Get("anthropic-beta")
+			path = r.URL.Path
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+		}))
+		defer srv.Close()
+
+		c := New(Config{BaseURL: srv.URL, APIKey: "k", HTTPClient: srv.Client()})
+		_, err := c.Stream(t.Context(), provider.Request{
+			Model:           "claude-opus-4-6",
+			ReasoningEffort: "xhigh",
+			Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != "/v1/messages" || strings.Contains(betaHdr, BetaInterleavedThink) ||
+			!strings.Contains(bodyStr, `"thinking":{"type":"adaptive"}`) ||
+			!strings.Contains(bodyStr, `"output_config":{"effort":"max"}`) ||
+			strings.Contains(bodyStr, `"budget_tokens"`) {
+			t.Fatalf("direct adaptive request mismatch: path=%q beta=%q body=%s", path, betaHdr, bodyStr)
+		}
+	})
+
+	t.Run("vertex", func(t *testing.T) {
+		var bodyStr, betaHdr, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			bodyStr = string(raw)
+			betaHdr = r.Header.Get("anthropic-beta")
+			path = r.URL.Path
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+		}))
+		defer srv.Close()
+
+		c := New(Config{
+			Mode:           ModeVertex,
+			BaseURL:        srv.URL,
+			VertexProject:  "proj",
+			VertexLocation: "us-east5",
+			VertexToken:    func(context.Context) (string, error) { return "tok", nil },
+			HTTPClient:     srv.Client(),
+		})
+		_, err := c.Stream(t.Context(), provider.Request{
+			Model:           "claude-sonnet-4-6@20260217",
+			ReasoningEffort: "high",
+			Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(path, ":streamRawPredict") || strings.Contains(betaHdr, BetaInterleavedThink) ||
+			!strings.Contains(bodyStr, `"thinking":{"type":"adaptive"}`) ||
+			!strings.Contains(bodyStr, `"output_config":{"effort":"high"}`) {
+			t.Fatalf("vertex adaptive request mismatch: path=%q beta=%q body=%s", path, betaHdr, bodyStr)
+		}
+	})
+
+	t.Run("bedrock_sonnet_4_6_caps_at_64k", func(t *testing.T) {
+		var bodyStr, path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			bodyStr = string(raw)
+			path = r.URL.Path
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		c := New(Config{
+			Mode:       ModeBedrock,
+			BaseURL:    srv.URL,
+			AWS:        auth.AWSCredentials{AccessKeyID: "AK", SecretAccessKey: "SK", Region: "us-east-1"},
+			HTTPClient: srv.Client(),
+		})
+		_, _ = c.Stream(t.Context(), provider.Request{
+			Model:           "ap.anthropic.claude-sonnet-4-6-v1:0",
+			ReasoningEffort: "medium",
+			MaxOutputTokens: 128_000,
+			Messages:        []schema.Message{{Role: schema.RoleUser, Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "hi"}}}},
+		}, nil)
+		if !strings.Contains(path, "/invoke-with-response-stream") ||
+			!strings.Contains(bodyStr, `"max_tokens":64000`) ||
+			!strings.Contains(bodyStr, `"thinking":{"type":"adaptive"}`) ||
+			!strings.Contains(bodyStr, `"output_config":{"effort":"medium"}`) ||
+			strings.Contains(bodyStr, BetaInterleavedThink) {
+			t.Fatalf("bedrock adaptive request mismatch: path=%q body=%s", path, bodyStr)
 		}
 	})
 }

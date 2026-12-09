@@ -53,23 +53,18 @@ type subagentResult struct {
 	Usage  schema.Usage `json:"usage"`
 }
 
-func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent TurnRequest, budget *turnBudget, req tools.SubagentRequest) (tools.Result, error) {
+func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent TurnRequest, turnStartedAt, turnDeadline time.Time, budget *turnBudget, req tools.SubagentRequest) (tools.Result, error) {
 	scope, err := executor.WorkspacePath(req.Path)
 	if err != nil {
 		return tools.Result{}, err
 	}
 	writable := req.Mode == "scoped_write"
 	if writable {
-		allowAll := e.cfg.SubagentAllowScopedWrite || parent.SubagentAllowScopedWrite
-		switch {
-		case len(parent.SubagentWritablePaths) > 0:
-			if !canDelegateWrite(scope, parent.SubagentWritablePaths) {
-				return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q (authorized paths: %s)", scope, strings.Join(parent.SubagentWritablePaths, ", "))
-			}
-		case allowAll:
-			// Explicitly authorized via SubagentAllowScopedWrite.
-		default:
-			return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q: no SubagentWritablePaths were configured for this turn (use read_only mode, or configure TurnRequest.SubagentWritablePaths or SubagentAllowScopedWrite)", scope)
+		if len(parent.SubagentWritablePaths) == 0 {
+			return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q: no SubagentWritablePaths were configured for this turn (use read_only mode or configure TurnRequest.SubagentWritablePaths)", scope)
+		}
+		if !canDelegateWrite(scope, parent.SubagentWritablePaths) {
+			return tools.Result{}, fmt.Errorf("scoped_write is not authorized for directory %q (authorized paths: %s)", scope, strings.Join(parent.SubagentWritablePaths, ", "))
 		}
 	}
 	select {
@@ -86,7 +81,7 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	}
 
 	childTools := e.buildSubagentTools(parent, scope, writable)
-	policy := buildSubagentPolicy(scope, req.Mode, childTools, req, parent, budget)
+	policy := e.buildSubagentPolicy(scope, req.Mode, childTools, req, parent, turnDeadline, budget)
 	cfg := Config{
 		MaxStepsPerTurn:        req.MaxSteps,
 		EnableNativeCache:      e.cfg.EnableNativeCache,
@@ -113,8 +108,8 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 		ThreadID:           childThread.ID,
 		Prompt:             req.Prompt,
 		MaxOutputTokens:    maxOut,
-		TurnDeadline:       parent.TurnDeadline,
-		TurnStartedAt:      parent.TurnStartedAt,
+		TurnDeadline:       turnDeadline,
+		TurnStartedAt:      turnStartedAt,
 		AuthorizationScope: parent.AuthorizationScope,
 		DiagnosticKey:      parent.DiagnosticKey,
 		Heartbeat: func(detail string) {
@@ -150,40 +145,53 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	}}, nil
 }
 
-func (e *Engine) buildSubagentTools(parent TurnRequest, scope string, writable bool) *tools.Registry {
-	hook := parent.SubagentTools
-	if hook == nil {
-		hook = e.cfg.SubagentTools
+// resolveSubagentExtraTools determines effective extra tools for a child turn.
+// A non-nil per-turn slice (including an explicit empty slice) restricts/revokes
+// global Config.SubagentExtraTools via intersection when global extras are set.
+func (e *Engine) resolveSubagentExtraTools(parent TurnRequest) []string {
+	if parent.SubagentExtraTools == nil {
+		return e.cfg.SubagentExtraTools
 	}
-	if hook != nil {
-		if custom := hook(e.tools, scope, writable); custom != nil {
-			return custom
+	if len(parent.SubagentExtraTools) == 0 {
+		return nil
+	}
+	if len(e.cfg.SubagentExtraTools) == 0 {
+		return parent.SubagentExtraTools
+	}
+	allowed := make(map[string]struct{}, len(e.cfg.SubagentExtraTools))
+	for _, name := range e.cfg.SubagentExtraTools {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			allowed[trimmed] = struct{}{}
 		}
 	}
-	allowExec := e.cfg.SubagentAllowExec || parent.SubagentAllowExec
-	var extra []string
-	if len(e.cfg.SubagentExtraTools) > 0 {
-		extra = append(extra, e.cfg.SubagentExtraTools...)
+	var out []string
+	for _, name := range parent.SubagentExtraTools {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			if _, ok := allowed[trimmed]; ok {
+				out = append(out, trimmed)
+			}
+		}
 	}
-	if len(parent.SubagentExtraTools) > 0 {
-		extra = append(extra, parent.SubagentExtraTools...)
-	}
-	if !allowExec && len(extra) == 0 {
+	return out
+}
+
+func (e *Engine) buildSubagentTools(parent TurnRequest, scope string, writable bool) *tools.Registry {
+	extra := e.resolveSubagentExtraTools(parent)
+	if len(extra) == 0 {
 		return e.tools.ChildWorkspace(scope, writable)
 	}
 	return e.tools.ChildWorkspaceWithOptions(scope, writable, tools.ChildWorkspaceOptions{
-		AllowExec:  allowExec,
 		ExtraTools: extra,
 	})
 }
 
-func buildSubagentPolicy(scope, mode string, childTools *tools.Registry, req tools.SubagentRequest, parent TurnRequest, budget *turnBudget) provider.StablePolicy {
+func (e *Engine) buildSubagentPolicy(scope, mode string, childTools *tools.Registry, req tools.SubagentRequest, parent TurnRequest, turnDeadline time.Time, budget *turnBudget) provider.StablePolicy {
 	var b strings.Builder
 	b.WriteString("You are a delegated subagent executing a focused task in an isolated context.\n")
 	b.WriteString("Complete the delegated task using only the tools available in this session and report findings or edits concisely.\n")
 	fmt.Fprintf(&b, "- Workspace scope: %q (mode: %s). All workspace paths are relative to the delegated directory.\n", scope, mode)
 
-	defs := childTools.AllToolDefs()
+	defs := childTools.ManifestToolDefs(false)
 	if len(defs) > 0 {
 		names := make([]string, 0, len(defs))
 		for _, d := range defs {
@@ -207,9 +215,18 @@ func buildSubagentPolicy(scope, mode string, childTools *tools.Registry, req too
 		fmt.Fprintf(&b, "- Step budget: at most %d model steps. Plan tool calls efficiently and leave your final step to summarize.\n", effSteps)
 	}
 
-	if !parent.TurnDeadline.IsZero() {
-		rem := max(time.Until(parent.TurnDeadline), 0)
+	if !turnDeadline.IsZero() {
+		rem := max(time.Until(turnDeadline), 0)
 		fmt.Fprintf(&b, "- Time budget: approximately %s remaining before the parent turn deadline. Finish and return your summary before time runs out.\n", formatCompactDuration(rem))
+	}
+
+	if hostPolicy := strings.TrimSpace(e.cfg.SubagentPolicy); hostPolicy != "" {
+		b.WriteString("\n")
+		b.WriteString(hostPolicy)
+	}
+	if turnPolicy := strings.TrimSpace(parent.SubagentPolicy); turnPolicy != "" {
+		b.WriteString("\n")
+		b.WriteString(turnPolicy)
 	}
 
 	return provider.StablePolicy{

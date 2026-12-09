@@ -466,12 +466,27 @@ func parseInteractionsSSE(r io.Reader, providerID, fallbackModel, namespace stri
 	}
 	attachInteractionsCitations(rawItems, canonical)
 
+	hasToolActivity := false
+	for _, b := range canonical {
+		if b.Type == schema.BlockToolCall || b.Type == schema.BlockHostedToolCall || b.Type == schema.BlockHostedToolResult {
+			hasToolActivity = true
+			break
+		}
+	}
+	incompleteReason := ""
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "max_tokens", "max_output_tokens", "finish_reason_max_tokens":
+		incompleteReason = "max_tokens"
+	}
+
 	return provider.Response{
 		ID:                interactionID,
 		Model:             model,
 		Blocks:            canonical,
 		Usage:             usage,
 		StopReason:        stopReason,
+		IncompleteReason:  incompleteReason,
+		HasToolActivity:   hasToolActivity,
 		ContinuationToken: continuationToken,
 		Native: &schema.NativeEnvelope{
 			Provider:   providerID,

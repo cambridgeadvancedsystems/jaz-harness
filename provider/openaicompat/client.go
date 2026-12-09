@@ -403,12 +403,18 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 		})
 	}
 
+	incompleteReason := ""
+	if strings.EqualFold(strings.TrimSpace(stopReason), "length") {
+		incompleteReason = "length"
+	}
 	return provider.Response{
-		ID:         respID,
-		Model:      model,
-		Blocks:     blocks,
-		Usage:      usage,
-		StopReason: stopReason,
+		ID:               respID,
+		Model:            model,
+		Blocks:           blocks,
+		Usage:            usage,
+		StopReason:       stopReason,
+		IncompleteReason: incompleteReason,
+		HasToolActivity:  len(calls) > 0,
 		Native: &schema.NativeEnvelope{
 			Provider:   providerID,
 			WireFormat: WireFormat,
