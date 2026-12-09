@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
@@ -91,16 +92,30 @@ func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.Workspa
 	return out, nil
 }
 
+// ChildWorkspaceOptions configures optional extra read-only tools for a
+// delegated subagent's tool registry. Only host-owned tools explicitly marked
+// SubagentSafe (and never parent gateways, workspace/image tools, run-control
+// tools, or external MCP/plugin tools) can be exposed via ExtraTools.
+type ChildWorkspaceOptions struct {
+	ExtraTools []string
+}
+
 // ChildWorkspace exposes only bounded filesystem operations already available
 // on the parent. Child tool arguments cannot override the delegated directory.
 func (r *Registry) ChildWorkspace(scope string, writable bool) *Registry {
+	return r.ChildWorkspaceWithOptions(scope, writable, ChildWorkspaceOptions{})
+}
+
+// ChildWorkspaceWithOptions builds a scoped child tool registry with optional
+// positively-declared host-owned SubagentSafe extra tools.
+func (r *Registry) ChildWorkspaceWithOptions(scope string, writable bool, opts ChildWorkspaceOptions) *Registry {
 	child := newRegistry(nil, nil)
 	r.mu.RLock()
 	workspace := r.workspace
 	r.mu.RUnlock()
 	if workspace != nil {
 		parent := workspace
-		workspace = NewWorkspaceToolset(func(ctx context.Context) (executor.Executor, error) {
+		scopedWS := NewWorkspaceToolset(func(ctx context.Context) (executor.Executor, error) {
 			ex, _, err := parent.attach(ctx, false)
 			if err != nil {
 				return nil, err
@@ -110,12 +125,71 @@ func (r *Registry) ChildWorkspace(scope string, writable bool) *Registry {
 			}
 			return ex, nil
 		})
-		workspace.SetMaxOutputBytes(parent.outputLimit())
-		workspace.registerStructured(child, inspectionTools, scope, r)
-		workspace.registerStructured(child, searchTools, scope, r)
+		scopedWS.SetMaxOutputBytes(parent.outputLimit())
+		scopedWS.registerStructured(child, inspectionTools, scope, r)
+		scopedWS.registerStructured(child, searchTools, scope, r)
 		if writable {
-			workspace.registerStructured(child, editTools, scope, r)
+			scopedWS.registerStructured(child, editTools, scope, r)
 		}
 	}
+	if len(opts.ExtraTools) > 0 {
+		r.mu.RLock()
+		catalog := r.skills
+		for _, rawName := range opts.ExtraTools {
+			name := strings.TrimSpace(rawName)
+			if name == "" || isSubagentRestrictedExtraTool(name) || child.Has(name) {
+				continue
+			}
+			ent, ok := r.entries[name]
+			if !ok {
+				continue
+			}
+			// Built-in skills_read in a child subagent must NEVER invoke
+			// parent MCP clients and must NEVER bypass a host-overridden
+			// skills_read registration; expose the local/snapshot-only reader
+			// ONLY when the unmodified built-in entry is active.
+			if name == "skills_read" && ent.builtin && catalog != nil {
+				child.Register(schema.ToolDef{
+					Name:        "skills_read",
+					Description: "Read a local or snapshot skill's SKILL.md instructions or reference document by skill name or skill:// URI.",
+					InputSchema: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string","description":"Skill name or skill:// URI"}},"required":["target"]}`),
+					AlwaysLoad:  true,
+					Category:    "core",
+				}, func(_ context.Context, args json.RawMessage) (string, error) {
+					var p struct {
+						Target string `json:"target"`
+					}
+					if err := json.Unmarshal(args, &p); err != nil {
+						return "", err
+					}
+					return catalog.ReadLocal(p.Target)
+				})
+				continue
+			}
+			// Require positive host-owned delegability; never promote external
+			// MCP/plugin handlers or raw workspace tools into a child registry.
+			if !ent.def.SubagentSafe || ent.def.ServerID != "" || ent.def.PluginID != "" || ent.def.Category == "workspace" {
+				continue
+			}
+			def := ent.def
+			def.DeferLoading = false
+			def.AlwaysLoad = true
+			child.RegisterRich(def, ent.handler)
+		}
+		r.mu.RUnlock()
+	}
 	return child
+}
+
+func isSubagentRestrictedExtraTool(name string) bool {
+	switch name {
+	case SubagentTool, "subagent", PlanTool,
+		"call_tool", "search_tools", "plugins_search",
+		"exec_command", "write_file", "edit_file", "apply_patch",
+		"read_file", "list_dir", "grep", "glob",
+		"view_image", "generate_image":
+		return true
+	default:
+		return false
+	}
 }

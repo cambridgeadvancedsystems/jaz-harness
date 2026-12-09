@@ -21,8 +21,18 @@ import (
 const codexDone = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-private\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"private-reasoning\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"visible output\"}]}]}}\n\n"
 
 func TestCodexStickyStateAcrossRestartAndCredentialRefresh(t *testing.T) {
-	for _, nextOwner := range []string{"owner-a", "owner-b"} {
-		t.Run(nextOwner, func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		nextOwner  string
+		relayMode  bool
+		relayOwner string
+	}{
+		{name: "owner-a", nextOwner: "owner-a"},
+		{name: "owner-b", nextOwner: "owner-b"},
+		{name: "owner-b_with_relay_owner_cannot_bypass_oauth_fence", nextOwner: "owner-b", relayMode: true, relayOwner: "org:o1:profile:p1"},
+	} {
+		nextOwner := tc.nextOwner
+		t.Run(tc.name, func(t *testing.T) {
 			type request struct {
 				body, sticky, session, auth string
 			}
@@ -54,7 +64,10 @@ func TestCodexStickyStateAcrossRestartAndCredentialRefresh(t *testing.T) {
 				manager := auth.NewCodexOAuthManager(auth.CodexOAuthConfig{
 					AuthPath: path, Issuer: srv.URL, HTTPClient: srv.Client(),
 				})
-				return New(Config{BaseURL: srv.URL, CodexOAuth: manager, HTTPClient: srv.Client()})
+				return New(Config{
+					BaseURL: srv.URL, CodexOAuth: manager, HTTPClient: srv.Client(),
+					RelayMode: tc.relayMode, RelayOwner: tc.relayOwner,
+				})
 			}
 			req := provider.Request{
 				ThreadID: "private-thread", Model: DefaultModel, CacheKey: "private-thread",

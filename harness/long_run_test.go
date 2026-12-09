@@ -189,7 +189,9 @@ func TestCancelParentWhileChildrenCompact(t *testing.T) {
 	providers := provider.NewRegistry()
 	providers.Register(p.ID(), p)
 	e := harness.New(harness.Config{
-		AutoCompact: true, CompactionConfig: compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
+		MaxConcurrentSubagents: 4,
+		AutoCompact:            true,
+		CompactionConfig:       compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
 	}, store.NewMemoryStore(), providers, nil, nil, nil)
 	thread, err := e.CreateThread(ctx, schema.Thread{Provider: p.ID(), Model: "gpt-6.1-sol"})
 	if err != nil {

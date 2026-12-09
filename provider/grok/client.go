@@ -27,6 +27,7 @@ type Config struct {
 	BaseURL      string
 	APIKey       string
 	RelayMode    bool
+	RelayOwner   string // Stable credential-owner identity for replay affinity across rotating relay tokens
 	ExtraHeaders map[string]string
 	HTTPClient   *http.Client
 }
@@ -111,12 +112,15 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
 	endpoint := c.cfg.BaseURL + "/responses"
-	credential := c.cfg.APIKey
-	if c.cfg.RelayMode && req.AuthorizationScope != "" {
-		credential = ""
+	owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders)
+	if !ok {
+		credential := c.cfg.APIKey
+		if c.cfg.RelayMode && req.AuthorizationScope != "" {
+			credential = ""
+		}
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		owner = provider.ReplayScope(credential, string(headers))
 	}
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(credential, string(headers))
 	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)

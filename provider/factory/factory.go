@@ -20,6 +20,7 @@ type ProfileConfig struct {
 	APIKey         string
 	BearerAuth     bool              // Use Authorization: Bearer on Anthropic direct (e.g. OAuth or LLM relays)
 	RelayMode      bool              // Route through a native LLM relay using Bearer auth without cloud project metadata
+	RelayOwner     string            // Stable credential-owner identity for native replay & KV cache affinity across rotating relay tokens
 	GeminiSurface  gemini.APISurface // "generate_content" (default) | "interactions"
 	CodexOAuth     *auth.CodexOAuthManager
 	VertexProject  string
@@ -42,6 +43,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -57,6 +59,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			BaseURL:      cfg.BaseURL,
 			CodexOAuth:   mgr,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			APIKey:       cfg.APIKey,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
@@ -69,6 +72,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			APIKey:       cfg.APIKey,
 			BearerAuth:   cfg.BearerAuth,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -79,6 +83,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			BaseURL:        cfg.BaseURL,
 			APIKey:         cfg.APIKey,
 			RelayMode:      cfg.RelayMode,
+			RelayOwner:     cfg.RelayOwner,
 			VertexProject:  cfg.VertexProject,
 			VertexLocation: cfg.VertexLocation,
 			VertexToken:    cfg.GCPTokenSource,
@@ -90,6 +95,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			ProviderID:   "bedrock_anthropic",
 			Mode:         anthropic.ModeBedrock,
 			BaseURL:      cfg.BaseURL,
+			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			AWS:          cfg.AWS,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
@@ -100,6 +107,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -111,6 +119,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -133,6 +142,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			Location:     cfg.VertexLocation,
 			TokenSource:  ts,
 			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -142,6 +152,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			Flavor:       openaicompat.FlavorMeta,
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil
@@ -151,6 +163,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			Flavor:       openaicompat.FlavorOpenRouter,
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			HTTPReferer:  cfg.HTTPReferer,
 			AppTitle:     cfg.AppTitle,
 			ExtraHeaders: cfg.ExtraHeaders,
@@ -163,6 +177,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			Flavor:       openaicompat.FlavorBedrock,
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			AWS:          &awsCopy,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
@@ -173,6 +189,8 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			Flavor:       openaicompat.FlavorGeneric,
 			BaseURL:      cfg.BaseURL,
 			APIKey:       cfg.APIKey,
+			RelayMode:    cfg.RelayMode,
+			RelayOwner:   cfg.RelayOwner,
 			ExtraHeaders: cfg.ExtraHeaders,
 			HTTPClient:   cfg.HTTPClient,
 		}), nil

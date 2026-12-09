@@ -49,6 +49,7 @@ type Config struct {
 	Location     string      // Vertex location ("global" | "us-central1" ...)
 	TokenSource  TokenSource // Vertex OAuth / Workload Identity Bearer token
 	RelayMode    bool        // Route through a native LLM relay using Bearer auth without requiring Project
+	RelayOwner   string      // Stable credential-owner identity for replay affinity across rotating relay tokens
 	ExtraHeaders map[string]string
 	HTTPClient   *http.Client
 }
@@ -283,11 +284,14 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		}
 		ctx = context.WithValue(ctx, pinnedTokenKey{}, credential)
 	}
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	if c.cfg.RelayMode && req.AuthorizationScope != "" {
-		credential = ""
+	owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders)
+	if !ok {
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		if c.cfg.RelayMode && req.AuthorizationScope != "" {
+			credential = ""
+		}
+		owner = provider.ReplayScope(credential, string(headers))
 	}
-	owner := provider.ReplayScope(credential, string(headers))
 	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, owner)
 	if req.ContinuationScope != "" && req.ContinuationScope != scope {
 		return out, errors.New("gemini continuation authorization scope changed")
@@ -453,12 +457,27 @@ func parseGeminiSSE(r io.Reader, providerID, fallbackModel, namespace string, em
 		}
 	}
 
+	hasToolActivity := false
+	for _, b := range parts.blocks {
+		if b.Type == schema.BlockToolCall || b.Type == schema.BlockHostedToolCall || b.Type == schema.BlockHostedToolResult {
+			hasToolActivity = true
+			break
+		}
+	}
+	incompleteReason := ""
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "max_tokens", "finish_reason_max_tokens":
+		incompleteReason = "max_tokens"
+	}
+
 	return provider.Response{
 		ID:                responseID,
 		Model:             model,
 		Blocks:            parts.blocks,
 		Usage:             usage,
 		StopReason:        stopReason,
+		IncompleteReason:  incompleteReason,
+		HasToolActivity:   hasToolActivity,
 		ContinuationToken: continuationToken,
 		Native: &schema.NativeEnvelope{
 			Provider:   providerID,

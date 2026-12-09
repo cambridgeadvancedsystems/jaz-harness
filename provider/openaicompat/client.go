@@ -40,6 +40,8 @@ type Config struct {
 	Flavor       Flavor
 	BaseURL      string
 	APIKey       string
+	RelayMode    bool
+	RelayOwner   string               // Stable credential-owner identity for replay affinity across rotating relay tokens
 	AWS          *auth.AWSCredentials // optional AWS SigV4 for Bedrock endpoints
 	HTTPReferer  string               // OpenRouter optional HTTP-Referer
 	AppTitle     string               // OpenRouter optional X-Title
@@ -166,10 +168,17 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		return provider.Response{}, err
 	}
 	endpoint := c.cfg.BaseURL + "/chat/completions"
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(c.cfg.APIKey, string(headers))
+	var awsKey string
 	if c.cfg.AWS != nil {
-		owner = provider.ReplayScope(owner, c.cfg.AWS.AccessKeyID)
+		awsKey = c.cfg.AWS.AccessKeyID
+	}
+	owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders, awsKey)
+	if !ok {
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		owner = provider.ReplayScope(c.cfg.APIKey, string(headers))
+		if c.cfg.AWS != nil {
+			owner = provider.ReplayScope(owner, c.cfg.AWS.AccessKeyID)
+		}
 	}
 	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
 	policy := req.ResolvePrefix().SystemPrompt
@@ -403,12 +412,18 @@ func parseChatSSE(r io.Reader, providerID, fallbackModel string, emit provider.S
 		})
 	}
 
+	incompleteReason := ""
+	if strings.EqualFold(strings.TrimSpace(stopReason), "length") {
+		incompleteReason = "length"
+	}
 	return provider.Response{
-		ID:         respID,
-		Model:      model,
-		Blocks:     blocks,
-		Usage:      usage,
-		StopReason: stopReason,
+		ID:               respID,
+		Model:            model,
+		Blocks:           blocks,
+		Usage:            usage,
+		StopReason:       stopReason,
+		IncompleteReason: incompleteReason,
+		HasToolActivity:  len(calls) > 0,
 		Native: &schema.NativeEnvelope{
 			Provider:   providerID,
 			WireFormat: WireFormat,

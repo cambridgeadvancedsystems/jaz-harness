@@ -139,6 +139,8 @@ var builtinModelSpecs = []ModelSpec{
 	openaiSpec("gpt-6.1-sol", 500_000, 128_000, 0.90, 450_000, 2.00, 0.20, 10.00),
 	openaiSpec("gpt-5.4", 400_000, 32_768, 0.85, 245_000, 2.50, 0.25, 10.00),
 	openaiSpec("gpt-5", 400_000, 32_768, 0.85, 245_000, 1.25, 0.125, 10.00),
+	openaiSpec("gpt-4.1", 1_047_576, 32_768, 0.85, 245_000, 2.00, 0.50, 8.00),
+	openaiSpec("gpt-4o", 128_000, 16_384, 0.85, 100_000, 2.50, 1.25, 10.00),
 	openaiSpec("o3", 200_000, 32_768, 0.85, 170_000, 2.00, 0.50, 8.00),
 
 	// Anthropic (direct, Vertex Anthropic, Bedrock Anthropic)
@@ -155,8 +157,18 @@ var builtinModelSpecs = []ModelSpec{
 	anthropicSpec("claude-sonnet-4-6", 1_000_000, 128_000, 0.82, 380_000, 3.00, 0.30, 15.00),
 	anthropicSpec("claude-opus-4-5", 1_000_000, 32_000, 0.82, 380_000, 15.00, 1.50, 75.00),
 	anthropicSpec("claude-opus-4-1", 200_000, 32_000, 0.82, 165_000, 15.00, 1.50, 75.00),
-	anthropicSpec("claude-sonnet-4-5", 1_000_000, 16_384, 0.82, 380_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-opus-4-0", 200_000, 32_000, 0.82, 165_000, 15.00, 1.50, 75.00),
+	anthropicSpec("claude-opus-4", 200_000, 32_000, 0.82, 165_000, 15.00, 1.50, 75.00),
+	anthropicSpec("claude-sonnet-4-5", 1_000_000, 64_000, 0.82, 380_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-sonnet-4-0", 200_000, 64_000, 0.82, 165_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-sonnet-4", 200_000, 64_000, 0.82, 165_000, 3.00, 0.30, 15.00),
 	anthropicSpec("claude-haiku-4-5", 200_000, 64_000, 0.85, 165_000, 1.00, 0.10, 5.00),
+	anthropicSpec("claude-3-7-sonnet", 200_000, 64_000, 0.82, 165_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-3-5-sonnet", 200_000, 8_192, 0.82, 165_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-3-5-haiku", 200_000, 8_192, 0.85, 165_000, 0.80, 0.08, 4.00),
+	anthropicSpec("claude-3-opus", 200_000, 4_096, 0.82, 165_000, 15.00, 1.50, 75.00),
+	anthropicSpec("claude-3-sonnet", 200_000, 4_096, 0.82, 165_000, 3.00, 0.30, 15.00),
+	anthropicSpec("claude-3-haiku", 200_000, 4_096, 0.85, 165_000, 0.25, 0.03, 1.25),
 
 	// Google Gemini (Vertex AI & Gemini API; 1M models compact at 400k by default)
 	geminiSpec("gemini-4-carbon", 3.00, 0.30, 15.00),
@@ -217,6 +229,9 @@ func LookupModel(providerName, modelID string) ModelSpec {
 		if providerName != "" {
 			out.Provider = providerName
 		}
+		if strings.EqualFold(strings.TrimSpace(providerName), "bedrock_anthropic") && NormalizeModelSlug(builtinModelSpecs[bestIdx].ID) == "claude-sonnet-4-6" {
+			out.MaxOutputTokens = 64_000
+		}
 		return out
 	}
 	return fallbackModelSpec(providerName, modelID, norm)
@@ -229,7 +244,11 @@ func NormalizeModelSlug(raw string) string {
 	if idx := strings.LastIndex(s, "/"); idx >= 0 {
 		s = s[idx+1:]
 	}
-	for _, prefix := range []string{"us.anthropic.", "eu.anthropic.", "global.anthropic.", "anthropic.", "meta.", "us.meta."} {
+	for _, prefix := range []string{
+		"us.anthropic.", "eu.anthropic.", "ap.anthropic.", "apac.anthropic.",
+		"jp.anthropic.", "au.anthropic.", "ca.anthropic.", "global.anthropic.",
+		"anthropic.", "meta.", "us.meta.",
+	} {
 		if strings.HasPrefix(s, prefix) {
 			s = strings.TrimPrefix(s, prefix)
 		}

@@ -37,21 +37,24 @@ type blockAcc struct {
 	inputBuf       strings.Builder
 	compactionBuf  strings.Builder
 	compactionNull bool
+	stopped        bool
 	redactedData   string
 	rawServer      json.RawMessage
 	citations      []schema.Citation
 }
 
 type anthropicStreamAcc struct {
-	callNamespace string
-	providerID    string
-	respID        string
-	model         string
-	stopReason    string
-	usage         anthropicUsage
-	done          bool
-	blocks        map[int]*blockAcc
-	emit          provider.StreamCallback
+	callNamespace   string
+	providerID      string
+	respID          string
+	model           string
+	stopReason      string
+	sawStopReason   bool
+	hasToolActivity bool
+	usage           anthropicUsage
+	done            bool
+	blocks          map[int]*blockAcc
+	emit            provider.StreamCallback
 }
 
 func newAnthropicStreamAcc(providerID, model string, emit provider.StreamCallback) *anthropicStreamAcc {
@@ -175,7 +178,10 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 			}
 		}
 		switch cb.Type {
+		case "tool_use", "server_tool_use":
+			a.hasToolActivity = true
 		case "web_search_tool_result", "web_fetch_tool_result", "tool_search_tool_result", "tool_reference":
+			a.hasToolActivity = true
 			blk.rawServer = append(json.RawMessage(nil), ev.ContentBlock...)
 		}
 		a.blocks[ev.Index] = blk
@@ -217,6 +223,7 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 				}
 			}
 		case "input_json_delta":
+			a.hasToolActivity = true
 			blk.inputBuf.WriteString(ev.Delta.PartialJSON)
 			if a.emit != nil && blk.blockType == "tool_use" && ev.Delta.PartialJSON != "" {
 				a.emit(provider.StreamChunk{Kind: provider.DeltaToolCallArgs, CallID: blk.id, Arguments: ev.Delta.PartialJSON})
@@ -231,9 +238,14 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 				})
 			}
 		}
+	case "content_block_stop":
+		if blk := a.blocks[ev.Index]; blk != nil {
+			blk.stopped = true
+		}
 	case "message_delta":
 		if ev.Delta != nil && ev.Delta.StopReason != "" {
 			a.stopReason = ev.Delta.StopReason
+			a.sawStopReason = true
 		}
 	case "error":
 		if ev.Error != nil {
@@ -261,13 +273,16 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		switch blk.blockType {
 		case "compaction":
 			content := blk.compactionBuf.String()
-			var nativeContent any = content
-			if content == "" && blk.compactionNull {
-				nativeContent = nil
+			// Unconditionally require content_block_stop plus non-null, non-empty
+			// content for every Anthropic compaction block regardless of stop
+			// reason so interrupted/incomplete or declined compaction markers
+			// never enter canonical or native replay and never replace history.
+			if !blk.stopped || blk.compactionNull || strings.TrimSpace(content) == "" {
+				continue
 			}
 			nativeMap := map[string]any{
 				"type":    "compaction",
-				"content": nativeContent,
+				"content": content,
 			}
 			raw, _ := json.Marshal(nativeMap)
 			rawNative = append(rawNative, raw)
@@ -369,6 +384,10 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		}
 	}
 
+	incompleteReason := ""
+	if a.sawStopReason && strings.EqualFold(strings.TrimSpace(a.stopReason), "max_tokens") {
+		incompleteReason = "max_tokens"
+	}
 	if a.stopReason == "" {
 		a.stopReason = "incomplete"
 	}
@@ -379,6 +398,8 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		Usage:              a.usage.result(),
 		ContextInputTokens: a.usage.contextInputTokens(),
 		StopReason:         a.stopReason,
+		IncompleteReason:   incompleteReason,
+		HasToolActivity:    a.hasToolActivity,
 		Native: &schema.NativeEnvelope{
 			Provider:   a.providerID,
 			WireFormat: WireFormat,

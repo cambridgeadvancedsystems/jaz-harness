@@ -19,17 +19,19 @@ type hostedActivity struct {
 
 func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.StreamCallback) (provider.Response, error) {
 	var (
-		respID         string
-		model          = fallbackModel
-		usage          schema.Usage
-		stopReason     = "completed"
-		rawItems       []json.RawMessage
-		indexedItems   []streamOutputItem
-		respCitations  []schema.Citation
-		sawDone        bool
-		eventName      string
-		startedHosted  = map[string]bool{}
-		streamCallIDs  = map[string]string{}
+		respID           string
+		model            = fallbackModel
+		usage            schema.Usage
+		stopReason       = "completed"
+		incompleteReason string
+		hasToolActivity  bool
+		rawItems         []json.RawMessage
+		indexedItems     []streamOutputItem
+		respCitations    []schema.Citation
+		sawDone          bool
+		eventName        string
+		startedHosted    = map[string]bool{}
+		streamCallIDs    = map[string]string{}
 		emitHostedOnce = func(callID, name, detail string) {
 			if emit == nil {
 				return
@@ -78,13 +80,16 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			ItemID      string          `json:"item_id"`
 			Item        json.RawMessage `json:"item"`
 			Response    *struct {
-				ID        string            `json:"id"`
-				Model     string            `json:"model"`
-				Status    string            `json:"status"`
-				Output    []json.RawMessage `json:"output"`
-				Citations []json.RawMessage `json:"citations"`
-				Usage     *UsagePayload     `json:"usage"`
-				Error     *struct {
+				ID                string            `json:"id"`
+				Model             string            `json:"model"`
+				Status            string            `json:"status"`
+				Output            []json.RawMessage `json:"output"`
+				Citations         []json.RawMessage `json:"citations"`
+				Usage             *UsagePayload     `json:"usage"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
+				Error *struct {
 					Message string `json:"message"`
 				} `json:"error"`
 			} `json:"response"`
@@ -119,9 +124,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				emit(provider.StreamChunk{Kind: provider.DeltaThinking, Text: ev.Delta})
 			}
 		case "response.image_generation_call.in_progress", "response.image_generation_call.generating":
+			hasToolActivity = true
 			emitHostedOnce(firstNonEmpty(ev.ItemID, ev.CallID), "image_generation", "")
 		case "response.output_item.added":
-			if emit != nil && len(ev.Item) > 0 {
+			if len(ev.Item) > 0 {
 				var meta struct {
 					Type   string `json:"type"`
 					ID     string `json:"id"`
@@ -134,20 +140,30 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 						streamCallIDs[meta.ID] = meta.CallID
 					}
 					if meta.Type == "function_call" && !isHosted(meta.CallID, meta.Name) {
-						emit(provider.StreamChunk{Kind: provider.DeltaToolCallStart, CallID: meta.CallID, ToolName: meta.Name})
+						hasToolActivity = true
+						if emit != nil {
+							emit(provider.StreamChunk{Kind: provider.DeltaToolCallStart, CallID: meta.CallID, ToolName: meta.Name})
+						}
 					} else if isHostedOutputItemType(meta.Type) || isHosted(meta.CallID, meta.Name) {
+						hasToolActivity = true
 						emitHostedOnce(firstNonEmpty(meta.CallID, meta.ID), hostedDisplayName(meta.Type, meta.Name), "")
+					} else if meta.Type != "" && !isNonToolOutputItemType(meta.Type) {
+						hasToolActivity = true
 					}
 				}
 			}
 		case "response.function_call_arguments.delta":
+			hasToolActivity = true
 			if emit != nil && ev.Delta != "" {
 				emit(provider.StreamChunk{Kind: provider.DeltaToolCallArgs, CallID: firstNonEmpty(ev.CallID, streamCallIDs[ev.ItemID]), Arguments: ev.Delta})
 			}
 		case "response.output_item.done":
 			if len(ev.Item) > 0 {
 				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, ev.Item)
-				_, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
+				decoded, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
+				if hostedDone != nil || rawItemHasToolActivity(ev.Item, decoded) {
+					hasToolActivity = true
+				}
 				if emit != nil && hostedDone != nil {
 					emit(provider.StreamChunk{
 						Kind:   provider.DeltaHostedToolComplete,
@@ -164,6 +180,9 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				if evType == "response.completed" && ev.Response.Status != "" {
 					stopReason = ev.Response.Status
 				}
+				if ev.Response.IncompleteDetails != nil && strings.TrimSpace(ev.Response.IncompleteDetails.Reason) != "" {
+					incompleteReason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
+				}
 				rawItems = ev.Response.Output
 				respCitations = parseTopLevelCitations(ev.Response.Citations)
 			}
@@ -173,10 +192,21 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				msg = ev.Response.Error.Message
 			}
 			return errors.New(msg)
+		default:
+			if isToolStreamEvent(evType) {
+				hasToolActivity = true
+			}
 		}
 		return nil
 	})
-	result := provider.Response{ID: respID, Model: model, Usage: usage, StopReason: stopReason}
+	result := provider.Response{
+		ID:               respID,
+		Model:            model,
+		Usage:            usage,
+		StopReason:       stopReason,
+		IncompleteReason: incompleteReason,
+		HasToolActivity:  hasToolActivity,
+	}
 	if err != nil {
 		return result, err
 	}
@@ -194,11 +224,16 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 	}
 	for i, item := range rawItems {
-		if isCompactionItemType(RawItemType(item)) && !HasOpaqueCompaction(item) {
-			return result, errors.New("responses stream returned an empty encrypted compaction item")
+		if isCompactionItemType(RawItemType(item)) {
+			if !HasOpaqueCompaction(item) {
+				return result, errors.New("responses stream returned an empty encrypted compaction item")
+			}
 		}
 		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
-		decoded, _ := decodeOutputItemWithActivity(rawItems[i], isHosted)
+		decoded, hostedDone := decodeOutputItemWithActivity(rawItems[i], isHosted)
+		if hostedDone != nil || rawItemHasToolActivity(rawItems[i], decoded) {
+			result.HasToolActivity = true
+		}
 		result.Blocks = append(result.Blocks, decoded...)
 	}
 	mergeCitationsIntoLastTextBlock(result.Blocks, respCitations)
@@ -206,6 +241,45 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		Provider: d.ProviderID, WireFormat: d.WireFormat, Model: model, ResponseID: respID, RawItems: rawItems,
 	}
 	return result, nil
+}
+
+func isNonToolOutputItemType(t string) bool {
+	switch t {
+	case "message", "reasoning", "compaction", "compaction_summary", "context_compaction", "configuration_update":
+		return true
+	default:
+		return false
+	}
+}
+
+func isToolStreamEvent(evType string) bool {
+	for _, prefix := range []string{
+		"response.mcp_call.",
+		"response.mcp_list_tools.",
+		"response.file_search_call.",
+		"response.web_search_call.",
+		"response.code_interpreter_call.",
+		"response.custom_tool_call.",
+		"response.computer_call.",
+	} {
+		if strings.HasPrefix(evType, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawItemHasToolActivity(raw json.RawMessage, decoded []schema.ContentBlock) bool {
+	kind := RawItemType(raw)
+	if kind == "function_call" || isHostedOutputItemType(kind) || (kind != "" && !isNonToolOutputItemType(kind)) {
+		return true
+	}
+	for _, b := range decoded {
+		if b.Type == schema.BlockToolCall || b.Type == schema.BlockHostedToolCall || b.Type == schema.BlockHostedToolResult {
+			return true
+		}
+	}
+	return false
 }
 
 type streamOutputItem struct {
@@ -254,7 +328,10 @@ func ensureResponsesCallID(raw json.RawMessage, responseID string, ordinal int) 
 
 func isHostedOutputItemType(t string) bool {
 	switch t {
-	case "web_search_call", "x_search_call", "image_generation_call", "custom_tool_call", "code_interpreter_call":
+	case "web_search_call", "web_fetch_call", "x_search_call", "image_generation_call",
+		"custom_tool_call", "code_interpreter_call", "mcp_call", "mcp_list_tools",
+		"mcp_approval_request", "file_search_call", "computer_call", "local_shell_call",
+		"shell_call", "apply_patch_call":
 		return true
 	default:
 		return false

@@ -127,19 +127,41 @@ func (e *Engine) ShouldCompact(spec schema.ModelSpec, lastInputTokens int64, sys
 }
 
 // SafeSplitIndex chooses a compaction boundary that keeps at least TailMessages
-// and NEVER splits between an assistant tool_call and its matching tool_result.
+// non-control conversation messages and NEVER splits between an assistant
+// tool_call and its matching tool_result.
 func (e *Engine) SafeSplitIndex(msgs []schema.Message) int {
 	if len(msgs) <= e.cfg.TailMessages {
 		return 0
 	}
-	idx := len(msgs) - e.cfg.TailMessages
-	for idx > 0 && isToolResultMessage(msgs[idx]) {
+	kept := 0
+	idx := len(msgs)
+	for idx > 0 && kept < e.cfg.TailMessages {
+		idx--
+		if !msgs[idx].TurnControl {
+			kept++
+		}
+	}
+	if idx <= 0 {
+		return 0
+	}
+	for idx > 0 && (isToolResultMessage(msgs[idx]) || msgs[idx].TurnControl) {
 		idx--
 	}
 	if idx > 0 && hasToolCalls(msgs[idx-1]) {
 		idx--
 	}
 	return idx
+}
+
+func stripTurnControl(msgs []schema.Message) []schema.Message {
+	out := make([]schema.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.TurnControl {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func isToolResultMessage(m schema.Message) bool {
@@ -210,7 +232,10 @@ func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req pr
 	replacesUpTo := prefix[len(prefix)-1].Seq
 	modelSpec := schema.LookupModel(p.ID(), model)
 
-	req.Messages = prefix
+	req.Messages = stripTurnControl(prefix)
+	if len(req.Messages) == 0 {
+		return schema.CompactionCheckpoint{}, false, nil
+	}
 	if rc, ok := p.(provider.RemoteCompactor); ok {
 		res, err := rc.Compact(ctx, req)
 		if observe != nil {
@@ -274,7 +299,12 @@ func (e *Engine) generateSummary(
 	observe func([]provider.RequestUsage, schema.Usage),
 ) (string, error) {
 	summaryMsgs := make([]schema.Message, 0, len(req.Messages)+3)
-	summaryMsgs = append(summaryMsgs, req.Messages...)
+	for _, m := range req.Messages {
+		if m.TurnControl {
+			continue
+		}
+		summaryMsgs = append(summaryMsgs, m)
+	}
 	summaryMsgs = append(summaryMsgs, schema.Message{
 		Role:   schema.RoleUser,
 		Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: compactionPrompt}},
@@ -361,6 +391,9 @@ func BuildFallbackSummary(msgs []schema.Message) string {
 	var b strings.Builder
 	b.WriteString("[Compacted conversation summary — cross-provider fallback digest]\n")
 	for _, m := range msgs {
+		if m.TurnControl {
+			continue
+		}
 		for _, blk := range m.Blocks {
 			var line string
 			switch blk.Type {

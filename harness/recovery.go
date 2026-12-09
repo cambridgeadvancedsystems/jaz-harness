@@ -149,6 +149,46 @@ func (j *turnJournal) priorSampledThrough() int64 {
 	return 0
 }
 
+// epochTruncationState recovers the durable per-epoch truncation continuation
+// count and whether any truncation resume control message in the current epoch
+// has not yet been sampled by a subsequent assistant response (surviving lease
+// yields, crash recovery, and queued steers/user inputs appended after the
+// truncation_resume marker).
+func (j *turnJournal) epochTruncationState() (count int, pendingResume bool) {
+	var lastMarkerSeq int64
+	var lastAssistantSampledSeq int64
+	for _, msg := range j.messages {
+		if msg.TurnEpoch != j.epoch {
+			continue
+		}
+		if msg.TurnControl && msg.TurnControlKind == "truncation_resume" {
+			count++
+			if msg.Seq > lastMarkerSeq {
+				lastMarkerSeq = msg.Seq
+			}
+		}
+		if msg.Role == schema.RoleAssistant {
+			if msg.SampledThroughSeq > lastAssistantSampledSeq {
+				lastAssistantSampledSeq = msg.SampledThroughSeq
+			} else if msg.SampledThroughSeq == 0 && lastMarkerSeq > 0 && msg.Seq > lastMarkerSeq && msg.Seq > lastAssistantSampledSeq {
+				// Fallback ONLY for synthetic/legacy assistant messages that did not record SampledThroughSeq.
+				lastAssistantSampledSeq = msg.Seq
+			}
+		}
+	}
+	if lastMarkerSeq > 0 && lastMarkerSeq > lastAssistantSampledSeq {
+		// Ensure the marker is still inside the active visible window (not already
+		// replaced by a committed compaction checkpoint).
+		for _, msg := range j.visible() {
+			if msg.Seq == lastMarkerSeq {
+				pendingResume = true
+				break
+			}
+		}
+	}
+	return count, pendingResume
+}
+
 // A revised authorization scope starts a new history boundary. Only the
 // contiguous authorized suffix is replayed, even if a prior scope is reused.
 func authorizedHistory(messages []schema.Message, scope string) ([]schema.Message, int64) {

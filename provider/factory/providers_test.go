@@ -425,6 +425,7 @@ func TestAnthropicNativeCompactionEndToEnd(t *testing.T) {
 			fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":1000}}}\n\n")
 			fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n")
 			fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Compacted summary of earlier work.\"}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
 			fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"iterations\":[{\"type\":\"compaction\",\"input_tokens\":1200,\"cache_read_input_tokens\":300,\"output_tokens\":250},{\"type\":\"message\",\"input_tokens\":400,\"output_tokens\":50}]}}\n\n")
 			return
 		}

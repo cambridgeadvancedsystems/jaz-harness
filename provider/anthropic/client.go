@@ -28,9 +28,10 @@ const (
 	BetaWebFetch         = "web-fetch-2025-09-10"
 	BetaAdvancedToolUse  = "advanced-tool-use-2025-11-20"
 	BetaCompaction       = "compact-2026-01-12"
-	BetaInterleavedThink = "interleaved-thinking-2025-05-14"
-	defaultMaxTokens     = 16384
-	maxCacheBreakpoints  = 4
+	BetaInterleavedThink   = "interleaved-thinking-2025-05-14"
+	defaultMaxTokens       = 65536
+	legacyDefaultMaxTokens = 16384
+	maxCacheBreakpoints    = 4
 )
 
 type Mode string
@@ -50,6 +51,7 @@ type Config struct {
 	APIKey         string // Anthropic API key, or relay Bearer token when BearerAuth/RelayMode is true
 	BearerAuth     bool   // Send Authorization: Bearer instead of x-api-key (for OAuth or LLM relays)
 	RelayMode      bool   // Talk through a native LLM relay using Bearer auth without requiring VertexProject
+	RelayOwner     string // Stable credential-owner identity for replay affinity across rotating relay tokens
 	VertexProject  string
 	VertexLocation string
 	VertexToken    TokenSource
@@ -171,20 +173,59 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		applyConversationCacheBreakpoints(messages, remaining, req.PriorCacheThroughSeq)
 	}
 
+	caps := anthropicModelCapabilities(req.Model, c.cfg.Mode, c.cfg.APIVersion)
+
+	callerExplicitMax := req.MaxOutputTokens > 0
 	maxTokens := req.MaxOutputTokens
 	if maxTokens <= 0 {
-		maxTokens = defaultMaxTokens
+		maxTokens = caps.defaultMaxTokens
+		if maxTokens <= 0 {
+			maxTokens = legacyDefaultMaxTokens
+		}
+	}
+	if caps.maxOutputTokensCap > 0 && maxTokens > caps.maxOutputTokensCap {
+		maxTokens = caps.maxOutputTokensCap
 	}
 
-	thinkingBudget := mapThinkingBudget(req.ReasoningEffort)
 	forcedTool := req.ToolChoice != nil && (req.ToolChoice.Mode == "required" || req.ToolChoice.Mode == "tool")
-	if forcedTool {
-		thinkingBudget = 0
+	if forcedTool && caps.rejectsForcedToolChoice {
+		return nil, nil, fmt.Errorf("anthropic: model %q does not support forced tool_choice (%s)", req.Model, req.ToolChoice.Mode)
 	}
-	if thinkingBudget > 0 {
-		addBeta(BetaInterleavedThink)
-		if maxTokens <= thinkingBudget {
-			maxTokens = thinkingBudget + 8192
+
+	outputEffort := ""
+	thinkingBudget := 0
+	thinkingEnabled := false
+	if caps.adaptiveThinking {
+		outputEffort = mapOutputEffort(req.ReasoningEffort, caps.supportsXHighEffort)
+		if outputEffort != "" && !forcedTool {
+			thinkingEnabled = true
+		}
+	} else if caps.manualThinking {
+		thinkingBudget = mapThinkingBudget(req.ReasoningEffort)
+		if forcedTool {
+			thinkingBudget = 0
+		}
+		if thinkingBudget > 0 {
+			if !callerExplicitMax && maxTokens <= thinkingBudget {
+				needed := thinkingBudget + 8192
+				if caps.maxOutputTokensCap > 0 && needed > caps.maxOutputTokensCap {
+					needed = caps.maxOutputTokensCap
+				}
+				if needed > maxTokens {
+					maxTokens = needed
+				}
+			}
+			if thinkingBudget >= maxTokens {
+				thinkingBudget = maxTokens - 1024
+			}
+			if thinkingBudget >= 1024 {
+				thinkingEnabled = true
+				if caps.interleavedThinkingBeta {
+					addBeta(BetaInterleavedThink)
+				}
+			} else {
+				thinkingBudget = 0
+			}
 		}
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
@@ -222,17 +263,28 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 	if tc := buildAnthropicToolChoice(req.ToolChoice); tc != nil {
 		out["tool_choice"] = tc
 	}
-	if thinkingBudget > 0 {
-		out["thinking"] = map[string]any{
-			"type":          "enabled",
-			"budget_tokens": thinkingBudget,
+	if thinkingEnabled {
+		if caps.adaptiveThinking {
+			out["thinking"] = map[string]any{
+				"type": "adaptive",
+			}
+		} else {
+			out["thinking"] = map[string]any{
+				"type":          "enabled",
+				"budget_tokens": thinkingBudget,
+			}
 		}
-	} else {
+	} else if !caps.forbidsSamplingParams {
 		if req.Temperature != nil {
 			out["temperature"] = *req.Temperature
 		}
 		if req.TopP != nil {
 			out["top_p"] = *req.TopP
+		}
+	}
+	if caps.adaptiveThinking && outputEffort != "" {
+		out["output_config"] = map[string]any{
+			"effort": outputEffort,
 		}
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
@@ -310,12 +362,15 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			return out, err
 		}
 	}
-	ownerCredential := credential
-	if req.AuthorizationScope != "" && c.cfg.RelayMode {
-		ownerCredential = ""
+	owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders, c.cfg.AWS.AccessKeyID)
+	if !ok {
+		ownerCredential := credential
+		if req.AuthorizationScope != "" && c.cfg.RelayMode {
+			ownerCredential = ""
+		}
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		owner = provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
 	}
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
 	route := provider.ReplayScope(endpoint, string(c.cfg.Mode), c.cfg.APIVersion)
 	scope := req.ReplayScope(c.ID(), WireFormat, route, owner)
 	wireReq := req
