@@ -170,9 +170,8 @@ func (j *turnJournal) epochTruncationState() (count int, pendingResume bool) {
 		if msg.Role == schema.RoleAssistant {
 			if msg.SampledThroughSeq > lastAssistantSampledSeq {
 				lastAssistantSampledSeq = msg.SampledThroughSeq
-			}
-			// Handle synthetic/legacy assistant messages without SampledThroughSeq.
-			if msg.Seq > lastAssistantSampledSeq && lastMarkerSeq > 0 && msg.Seq > lastMarkerSeq {
+			} else if msg.SampledThroughSeq == 0 && lastMarkerSeq > 0 && msg.Seq > lastMarkerSeq && msg.Seq > lastAssistantSampledSeq {
+				// Fallback ONLY for synthetic/legacy assistant messages that did not record SampledThroughSeq.
 				lastAssistantSampledSeq = msg.Seq
 			}
 		}

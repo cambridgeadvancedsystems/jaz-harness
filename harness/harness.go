@@ -82,9 +82,10 @@ type TurnContinuation struct {
 	RoutingCheckpoint       []byte `json:"-"` // sensitive; persist separately in protected storage
 	Steps                   int
 	LastInputTokens         int64
-	TruncationContinuations int
-	TurnStartedAt           time.Time
-	TurnDeadline            time.Time
+	TruncationContinuations  int
+	DeclinedServerCompaction bool
+	TurnStartedAt            time.Time
+	TurnDeadline             time.Time
 }
 
 type TurnResult struct {
@@ -307,6 +308,10 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		lastInputTokens = req.Resume.LastInputTokens
 		previousSteps = req.Resume.Steps
 		truncationContinuations = req.Resume.TruncationContinuations
+		declinedCompactionPause = req.Resume.DeclinedServerCompaction
+		if declinedCompactionPause {
+			provCompaction = nil
+		}
 		if turnDeadline.IsZero() {
 			turnDeadline = req.Resume.TurnDeadline
 		}
@@ -423,10 +428,11 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 					LastInputTokens:         lastInputTokens,
 					Prefix:                  &prefix,
 					RoutingCheckpoint:       routeState.MarshalCheckpoint(),
-					RequestSequence:         meter.diagnostics.Sequence,
-					TruncationContinuations: truncationContinuations,
-					TurnStartedAt:           turnStartedAt,
-					TurnDeadline:            turnDeadline,
+					RequestSequence:          meter.diagnostics.Sequence,
+					TruncationContinuations:  truncationContinuations,
+					DeclinedServerCompaction: declinedCompactionPause,
+					TurnStartedAt:            turnStartedAt,
+					TurnDeadline:             turnDeadline,
 				},
 			}, nil
 		}

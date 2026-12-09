@@ -105,6 +105,15 @@ func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, 
 	return stripInvalidCompactionBlocks(resp.Blocks), stripInvalidCompactionNative(resp.Native), false, nil
 }
 
+func isCompactionOpaqueType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "compaction", "compaction_summary", "context_compaction":
+		return true
+	default:
+		return false
+	}
+}
+
 func isCommittableCompactionBlock(b schema.ContentBlock) bool {
 	if b.Type != schema.BlockCompaction {
 		return false
@@ -116,7 +125,7 @@ func isCommittableCompactionBlock(b schema.ContentBlock) bool {
 	if err := json.Unmarshal(b.ProviderOpaque, &obj); err != nil || obj == nil {
 		return strings.TrimSpace(b.Text) != ""
 	}
-	if typ, _ := obj["type"].(string); typ == "compaction" {
+	if typ, _ := obj["type"].(string); isCompactionOpaqueType(typ) {
 		if enc, hasEnc := obj["encrypted_content"]; hasEnc {
 			s, _ := enc.(string)
 			return strings.TrimSpace(s) != ""
@@ -150,7 +159,7 @@ func stripInvalidCompactionNative(native *schema.NativeEnvelope) *schema.NativeE
 	for _, raw := range native.RawItems {
 		var obj map[string]any
 		if json.Unmarshal(raw, &obj) == nil && obj != nil {
-			if typ, _ := obj["type"].(string); typ == "compaction" {
+			if typ, _ := obj["type"].(string); isCompactionOpaqueType(typ) {
 				if !isCommittableCompactionBlock(schema.ContentBlock{Type: schema.BlockCompaction, ProviderOpaque: raw}) {
 					changed = true
 					continue

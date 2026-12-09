@@ -487,6 +487,23 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		if res, err := em.RunTurn(t.Context(), harness.TurnRequest{ThreadID: thm.ID, Prompt: "hi"}); err == nil || res.Steps != 1 {
 			t.Fatalf("mcp_call stream activity must fail closed: res=%+v err=%v", res, err)
 		}
+
+		// 5. Responses compaction aliases (compaction_summary, context_compaction) persist durable checkpoints cleanly.
+		for _, alias := range []string{"compaction_summary", "context_compaction"} {
+			srvAlias := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeEvents(w, fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":40},"output":[{"type":"%s","encrypted_content":"enc_%s"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after %s"}]}]}}`, alias, alias, alias))
+			}))
+			ea, tha := openAIHarness(t, store.NewMemoryStore(), srvAlias, harness.Config{}, nil)
+			resA, errA := ea.RunTurn(t.Context(), harness.TurnRequest{ThreadID: tha.ID, Prompt: "keep alias"})
+			srvAlias.Close()
+			if errA != nil || !resA.Compacted || resA.AssistantText != "after "+alias {
+				t.Fatalf("responses alias %q turn = %+v, %v", alias, resA, errA)
+			}
+			cpA, foundA, errA := ea.Store().LatestCompaction(t.Context(), tha.ID)
+			if errA != nil || !foundA || !strings.Contains(string(cpA.OpaqueItem), "enc_"+alias) || strings.TrimSpace(cpA.SummaryText) == "" {
+				t.Fatalf("responses alias %q checkpoint invalid: %+v found=%v err=%v", alias, cpA, foundA, errA)
+			}
+		}
 	})
 
 	t.Run("anthropic_sse_interrupted_and_null_compaction_preserve_history_while_completed_compaction_commits", func(t *testing.T) {
@@ -640,6 +657,72 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 		if !strings.Contains(secondReq, "keep original history") || strings.Contains(secondReq, "context_management") {
 			t.Fatalf("null-only compaction resume did not retain original history with compaction disabled: %s", secondReq)
 		}
+
+		// Non-max_tokens (end_turn) and implicit-incomplete (message_stop without stop_reason) unstopped compaction blocks NEVER commit checkpoints.
+		eUnstoppedEnd, thUnstoppedEnd, resUE, errUE := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m10\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"unstopped end_turn summary\"}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"normal reply\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+		})
+		if errUE != nil || resUE.Compacted || resUE.AssistantText != "normal reply" {
+			t.Fatalf("unstopped end_turn compaction = %+v, %v", resUE, errUE)
+		}
+		if _, found, err := eUnstoppedEnd.Store().LatestCompaction(t.Context(), thUnstoppedEnd.ID); err != nil || found {
+			t.Fatalf("unstopped end_turn compaction must not commit checkpoint: found=%v err=%v", found, err)
+		}
+
+		eImplicitInc, thImplicitInc, _, errII := runAnthropicSSE(t, []string{
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m11\",\"usage\":{\"input_tokens\":50}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"implicit incomplete summary\"}}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n",
+		})
+		if errII == nil {
+			t.Fatal("expected truncation error for implicit incomplete stream")
+		}
+		if _, found, err := eImplicitInc.Store().LatestCompaction(t.Context(), thImplicitInc.ID); err != nil || found {
+			t.Fatalf("implicit incomplete unstopped compaction must not commit checkpoint: found=%v err=%v", found, err)
+		}
+
+		// Repeated null-only compaction pause across a yield boundary fails closed on the 2nd call (no checkpoint, no 3rd call).
+		var repeatCalls atomic.Int32
+		srvRepeatNull := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			repeatCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m12\",\"usage\":{\"input_tokens\":50}}}\n\n"+
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n"+
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		}))
+		defer srvRepeatNull.Close()
+		psRN := provider.NewRegistry()
+		psRN.Register("anthropic", anthropic.New(anthropic.Config{BaseURL: srvRepeatNull.URL, APIKey: "k", HTTPClient: srvRepeatNull.Client()}))
+		eRN := harness.New(harness.Config{NativeServerCompaction: true}, store.NewMemoryStore(), psRN, nil, nil, nil)
+		thRN, err := eRN.CreateThread(t.Context(), schema.Thread{Provider: "anthropic", Model: "claude-sonnet-4-6"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		yRN, err := eRN.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID:    thRN.ID,
+			Prompt:      "repeat null pause",
+			ShouldYield: func() bool { return true },
+		})
+		if err != nil || yRN.Continuation == nil || !yRN.Continuation.DeclinedServerCompaction {
+			t.Fatalf("expected yield carrying DeclinedServerCompaction=true: %+v, %v", yRN, err)
+		}
+		resRN, errRN := eRN.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID: thRN.ID,
+			Resume:   yRN.Continuation,
+		})
+		srvRepeatNull.Close()
+		if errRN == nil || resRN.Status != "failed" || repeatCalls.Load() != 2 {
+			t.Fatalf("repeated null compaction pause across yield must fail closed on 2nd call: res=%+v err=%v calls=%d", resRN, errRN, repeatCalls.Load())
+		}
+		if _, found, err := eRN.Store().LatestCompaction(t.Context(), thRN.ID); err != nil || found {
+			t.Fatalf("repeated null pause must not commit checkpoint: found=%v err=%v", found, err)
+		}
 	})
 
 	t.Run("gemini_interactions_stream_only_tool_call_omitted_from_terminal_steps_fails_closed", func(t *testing.T) {
@@ -754,6 +837,34 @@ func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T
 			!strings.Contains(pSteer.calls[1].Messages[1].Blocks[0].Text, "Steer partial ") ||
 			pSteer.calls[1].Messages[len(pSteer.calls[1].Messages)-1].Blocks[0].Text != "Also add conclusion" {
 			t.Fatalf("steered resume lost partial text or steer input: %+v", pSteer.calls[1].Messages)
+		}
+
+		// Authoritative non-zero SampledThroughSeq preceding a truncation_resume marker is NOT overridden by msg.Seq > markerSeq.
+		pCursor := &scriptedProvider{id: "openai", wireFormat: "openai_responses", responses: []provider.Response{
+			{StopReason: "completed", Blocks: []schema.ContentBlock{modelText("finished")}},
+		}}
+		psCursor := provider.NewRegistry()
+		psCursor.Register("openai", pCursor)
+		stCursor := store.NewMemoryStore()
+		eCursor := harness.New(harness.Config{
+			AutoCompact:      true,
+			CompactionConfig: compact.Config{AutoCompactTokenLimit: 1, TailMessages: 1},
+		}, stCursor, psCursor, nil, nil, nil)
+		thCursor, err := eCursor.CreateThread(t.Context(), schema.Thread{Provider: "openai", TurnEpoch: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1, _ := stCursor.AppendMessage(t.Context(), thCursor.ID, schema.Message{TurnEpoch: 1, Role: schema.RoleUser, Blocks: []schema.ContentBlock{modelText("Goal")}})
+		_, _ = stCursor.AppendMessage(t.Context(), thCursor.ID, schema.Message{TurnEpoch: 1, Role: schema.RoleAssistant, SampledThroughSeq: m1.Seq, Blocks: []schema.ContentBlock{modelText("Partial A ")}})
+		_, _ = stCursor.AppendMessage(t.Context(), thCursor.ID, schema.Message{TurnEpoch: 1, Role: schema.RoleUser, TurnControl: true, TurnControlKind: "truncation_resume", Blocks: []schema.ContentBlock{modelText("continue")}})
+		// Later assistant message whose explicit SampledThroughSeq still precedes the marker (m1.Seq < marker.Seq).
+		_, _ = stCursor.AppendMessage(t.Context(), thCursor.ID, schema.Message{TurnEpoch: 1, Role: schema.RoleAssistant, SampledThroughSeq: m1.Seq, Blocks: []schema.ContentBlock{modelText("Earlier cursor shard")}})
+		resCursor, errCursor := eCursor.RunTurn(t.Context(), harness.TurnRequest{
+			ThreadID: thCursor.ID,
+			Resume:   &harness.TurnContinuation{Steps: 1, LastInputTokens: 5000},
+		})
+		if errCursor != nil || resCursor.Compacted {
+			t.Fatalf("assistant with SampledThroughSeq preceding marker must keep pendingResume=true: %+v, %v", resCursor, errCursor)
 		}
 	})
 }

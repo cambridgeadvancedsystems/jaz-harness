@@ -267,18 +267,17 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		canonical []schema.ContentBlock
 		rawNative []json.RawMessage
 	)
-	truncatedStop := isAnthropicTruncatedStop(a.stopReason)
 
 	for _, idx := range indices {
 		blk := a.blocks[idx]
 		switch blk.blockType {
 		case "compaction":
 			content := blk.compactionBuf.String()
-			// Omit declined (content: null), empty, or interrupted (unstopped on
-			// truncated stop) compaction blocks from both canonical and native
-			// outputs so persistence never replaces live history with an invalid
-			// checkpoint, while preserving any earlier validated compaction block.
-			if blk.compactionNull || strings.TrimSpace(content) == "" || (truncatedStop && !blk.stopped) {
+			// Unconditionally require content_block_stop plus non-null, non-empty
+			// content for every Anthropic compaction block regardless of stop
+			// reason so interrupted/incomplete or declined compaction markers
+			// never enter canonical or native replay and never replace history.
+			if !blk.stopped || blk.compactionNull || strings.TrimSpace(content) == "" {
 				continue
 			}
 			nativeMap := map[string]any{
@@ -408,14 +407,5 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 			ResponseID: a.respID,
 			RawItems:   rawNative,
 		},
-	}
-}
-
-func isAnthropicTruncatedStop(stopReason string) bool {
-	switch strings.ToLower(strings.TrimSpace(stopReason)) {
-	case "max_tokens", "model_context_window_exceeded":
-		return true
-	default:
-		return false
 	}
 }
