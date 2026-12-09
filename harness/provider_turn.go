@@ -121,6 +121,26 @@ func postCompactionNative(native *schema.NativeEnvelope, marker json.RawMessage)
 	return nil
 }
 
+const maxTruncationContinuations = 2
+
+func hasToolCallBlocks(blocks []schema.ContentBlock) bool {
+	for _, b := range blocks {
+		if b.Type == schema.BlockToolCall {
+			return true
+		}
+	}
+	return false
+}
+
+func isOutputTokenTruncation(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_tokens", "length", "incomplete", "max_output_tokens", "finish_reason_max_tokens":
+		return true
+	default:
+		return false
+	}
+}
+
 func partialAssistantResponse(resp provider.Response) provider.Response {
 	// A token-limited response may include incomplete tool JSON that a codec
 	// sanitized into valid arguments. Persist only safely replayable content.

@@ -250,7 +250,7 @@ func fallbackModelSpec(providerName, modelID, norm string) ModelSpec {
 	p := strings.ToLower(strings.TrimSpace(providerName))
 	switch {
 	case strings.Contains(norm, "claude") || strings.Contains(norm, "fable") || strings.Contains(p, "anthropic"):
-		spec := anthropicSpec(modelID, 200_000, 16_384, 0.82, 165_000, 3.00, 0.30, 15.00)
+		spec := anthropicSpec(modelID, 200_000, 65_536, 0.82, 165_000, 3.00, 0.30, 15.00)
 		spec.Provider = providerName
 		return spec
 	case strings.Contains(norm, "gemini") || strings.Contains(p, "gemini") || p == "vertex":
@@ -268,11 +268,11 @@ func fallbackModelSpec(providerName, modelID, norm string) ModelSpec {
 			ctxWin = 1_000_000
 			limit = 300_000
 		}
-		spec := llamaSpec(modelID, ctxWin, 16_384, 0.82, limit, 0.30, 0.80)
+		spec := llamaSpec(modelID, ctxWin, 65_536, 0.82, limit, 0.30, 0.80)
 		spec.Provider = providerName
 		return spec
 	default:
-		spec := openaiSpec(modelID, 200_000, 16_384, 0.85, 170_000, 2.50, 0.25, 10.00)
+		spec := openaiSpec(modelID, 200_000, 65_536, 0.85, 170_000, 2.50, 0.25, 10.00)
 		spec.Provider = providerName
 		spec.SupportsRemoteCompaction = p == "openai" || p == "codex_oauth"
 		return spec

@@ -3,6 +3,7 @@ package anthropic
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
@@ -360,4 +361,48 @@ func mapThinkingBudget(effort string) int {
 	default:
 		return 0
 	}
+}
+
+func mapOutputEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max":
+		return "max"
+	default:
+		return ""
+	}
+}
+
+// supportsAdaptiveThinking reports whether model supports Anthropic's native
+// adaptive thinking and output_config.effort (Claude 4.6+ and Claude 5+/Fable 5+).
+func supportsAdaptiveThinking(model string) bool {
+	norm := schema.NormalizeModelSlug(model)
+	if idx := strings.Index(norm, "@"); idx > 0 {
+		norm = norm[:idx]
+	}
+	if !strings.Contains(norm, "claude") && !strings.Contains(norm, "fable") {
+		return false
+	}
+	tokens := strings.FieldsFunc(norm, func(r rune) bool {
+		return r == '-' || r == '.' || r == '_'
+	})
+	for i, tok := range tokens {
+		major, err := strconv.Atoi(tok)
+		if err != nil || major < 1 || major >= 100 {
+			continue
+		}
+		minor := 0
+		if i+1 < len(tokens) {
+			if m, merr := strconv.Atoi(tokens[i+1]); merr == nil && m >= 0 && m < 100 {
+				minor = m
+			}
+		}
+		return major > 4 || (major == 4 && minor >= 6)
+	}
+	return false
 }

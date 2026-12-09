@@ -30,7 +30,7 @@ func TestPlanUpdatesUseChecklistEventAndModelOrder(t *testing.T) {
 	p := &scriptedProvider{id: "openai", responses: []provider.Response{
 		{Blocks: []schema.ContentBlock{
 			modelTool("one", "update_plan", `{"explanation":"Starting","plan":[{"step":"Read the inputs","status":"in_progress"}]}`),
-			modelTool("bad", "update_plan", `{"plan":[{"step":"- list","status":"pending"}]}`),
+			modelTool("bad", "update_plan", `{"plan":[{"step":"# heading","status":"pending"}]}`),
 			modelTool("two", "call_tool", `{"name":"update_plan","arguments":{"plan":[{"step":"Read the inputs","status":"completed"}]}}`),
 		}},
 		{Blocks: []schema.ContentBlock{modelText("Done")}},

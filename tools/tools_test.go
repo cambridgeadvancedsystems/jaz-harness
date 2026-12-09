@@ -225,3 +225,72 @@ func TestEagerCoreImmutableAndExternalToolsStrictlyDeferred(t *testing.T) {
 		t.Fatalf("TruncateUTF8 corrupted UTF-8: %q", trimmed)
 	}
 }
+
+func TestUpdatePlanSanitizesPrefixesAndRejectsInvalidMarkdown(t *testing.T) {
+	reg := tools.NewRegistry(nil, nil)
+	var captured schema.PlanUpdate
+	ctx := tools.WithRunControl(context.Background(), tools.RunControl{
+		UpdatePlan: func(_ context.Context, plan schema.PlanUpdate) error {
+			captured = plan
+			return nil
+		},
+	})
+
+	validArgs := `{"explanation":"Progress","plan":[
+		{"step":"- Read inputs","status":"completed"},
+		{"step":"* Run tests","status":"in_progress"},
+		{"step":"+ Build binary","status":"pending"},
+		{"step":"1. Inspect code","status":"pending"},
+		{"step":"12) Verify output","status":"pending"},
+		{"step":"  3.   Trimmed step  ","status":"pending"},
+		{"step":"1999 release notes","status":"pending"},
+		{"step":"3.14 approximation","status":"pending"}
+	]}`
+	if out, err := reg.Execute(ctx, tools.PlanTool, json.RawMessage(validArgs)); err != nil || out != "Plan updated" {
+		t.Fatalf("update_plan rejected valid sanitized steps: out=%q err=%v", out, err)
+	}
+	want := []string{
+		"Read inputs",
+		"Run tests",
+		"Build binary",
+		"Inspect code",
+		"Verify output",
+		"Trimmed step",
+		"1999 release notes",
+		"3.14 approximation",
+	}
+	if len(captured.Plan) != len(want) {
+		t.Fatalf("got %d plan items, want %d: %+v", len(captured.Plan), len(want), captured.Plan)
+	}
+	for i, w := range want {
+		if captured.Plan[i].Content != w {
+			t.Fatalf("step %d = %q, want %q", i, captured.Plan[i].Content, w)
+		}
+	}
+
+	invalidSteps := []string{
+		"",
+		"   ",
+		"- ",
+		"1. ",
+		"2) ",
+		"# Heading",
+		"## Subheading",
+		"- # Nested heading",
+		"#",
+		"```go",
+		"> blockquote",
+		"| col1 | col2 |",
+		"line one\nline two",
+		"- line one\nline two",
+		strings.Repeat("x", 241),
+	}
+	for _, bad := range invalidSteps {
+		payload, _ := json.Marshal(map[string]any{
+			"plan": []map[string]any{{"step": bad, "status": "pending"}},
+		})
+		if _, err := reg.Execute(ctx, tools.PlanTool, payload); err == nil {
+			t.Fatalf("expected update_plan to reject invalid step %q", bad)
+		}
+	}
+}

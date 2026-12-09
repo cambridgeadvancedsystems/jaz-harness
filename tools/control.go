@@ -94,7 +94,11 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	active := false
 	for i, step := range args.Plan {
-		content := strings.TrimSpace(step.Step)
+		rawStep := strings.TrimSpace(step.Step)
+		if strings.ContainsAny(rawStep, "\r\n") {
+			return "", fmt.Errorf("plan step %d must be a plain-text line of 1–240 characters", i+1)
+		}
+		content := sanitizePlanStep(rawStep)
 		if !plainPlanStep(content) {
 			return "", fmt.Errorf("plan step %d must be a plain-text line of 1–240 characters", i+1)
 		}
@@ -120,17 +124,45 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 	return "Plan updated", nil
 }
 
+func sanitizePlanStep(raw string) string {
+	text := strings.TrimSpace(raw)
+	for {
+		next := stripPlanStepPrefix(text)
+		if next == text {
+			return text
+		}
+		text = strings.TrimSpace(next)
+	}
+}
+
+func stripPlanStepPrefix(text string) string {
+	for _, prefix := range []string{"- ", "* ", "+ "} {
+		if strings.HasPrefix(text, prefix) {
+			return strings.TrimPrefix(text, prefix)
+		}
+	}
+	rest := strings.TrimLeft(text, "0123456789")
+	if rest != text {
+		if strings.HasPrefix(rest, ". ") {
+			return strings.TrimPrefix(rest, ". ")
+		}
+		if strings.HasPrefix(rest, ") ") {
+			return strings.TrimPrefix(rest, ") ")
+		}
+	}
+	return text
+}
+
 func plainPlanStep(text string) bool {
 	if text == "" || utf8.RuneCountInString(text) > 240 || strings.ContainsAny(text, "\r\n") || text == "#" {
 		return false
 	}
-	for _, prefix := range []string{"# ", "##", "- ", "* ", "+ ", "> ", "```", "|"} {
+	for _, prefix := range []string{"# ", "##", "> ", "```", "|"} {
 		if strings.HasPrefix(text, prefix) {
 			return false
 		}
 	}
-	label := strings.TrimLeft(text, "0123456789")
-	return label == text || !strings.HasPrefix(label, ". ") && !strings.HasPrefix(label, ") ")
+	return true
 }
 
 func invokeSubagent(ctx context.Context, raw json.RawMessage) (Result, error) {

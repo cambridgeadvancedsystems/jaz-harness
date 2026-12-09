@@ -18,6 +18,11 @@ import (
 
 type Config struct {
 	MaxStepsPerTurn             int // positive values opt in to a shared model-step budget
+	MaxConcurrentSubagents      int // max parallel subagents per turn (default 8)
+	SubagentAllowExec           bool
+	SubagentAllowScopedWrite    bool
+	SubagentExtraTools          []string
+	SubagentTools               func(parent *tools.Registry, scope string, writable bool) *tools.Registry
 	EnableNativeCache           bool
 	DefaultHostedTools          bool
 	EnableNativeImageGeneration bool // opt-in OpenAI/Azure Responses native hosted image_generation tool
@@ -47,9 +52,17 @@ type TurnRequest struct {
 	EnableImageGeneration *bool // optional per-turn override for native hosted image_generation (OpenAI/Azure)
 	MaxOutputTokens       int
 	CachedContent         string // optional Gemini 2.5/3 cachedContent name
+	// TurnDeadline is an optional wall-clock deadline for the turn; zero means no deadline.
+	TurnDeadline time.Time
+	// TurnStartedAt is the optional turn start time; defaults to time.Now() when TurnDeadline is set.
+	TurnStartedAt time.Time
 	// SubagentWritablePaths authorizes scoped writes under these workspace-relative directories.
-	SubagentWritablePaths []string
-	Heartbeat             func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
+	SubagentWritablePaths    []string
+	SubagentAllowExec        bool
+	SubagentAllowScopedWrite bool
+	SubagentExtraTools       []string
+	SubagentTools            func(parent *tools.Registry, scope string, writable bool) *tools.Registry
+	Heartbeat                func(detail string) // optional liveness callback (e.g. Temporal activity heartbeat)
 	// Resume uses the existing epoch and skips the turn-start event.
 	// A host can supply new input, or leave Prompt and Images empty to resume from durable history.
 	Resume *TurnContinuation
@@ -192,9 +205,16 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	if e.cfg.MaxStepsPerTurn > 0 && (req.ShouldYield != nil || req.Resume != nil) {
 		return TurnResult{}, fmt.Errorf("turn cannot yield or resume with a configured step budget")
 	}
+	maxChildren := e.cfg.MaxConcurrentSubagents
+	if maxChildren <= 0 {
+		maxChildren = defaultMaxConcurrentSubagents
+	}
+	if maxChildren > maxConcurrentSubagentsCap {
+		maxChildren = maxConcurrentSubagentsCap
+	}
 	budget := &turnBudget{
 		maxSteps: e.cfg.MaxStepsPerTurn,
-		children: make(chan struct{}, maxConcurrentSubagents),
+		children: make(chan struct{}, maxChildren),
 	}
 	budget.steps.Store(int64(e.cfg.MaxStepsPerTurn))
 	return e.runTurn(ctx, req, budget, false)
@@ -267,12 +287,17 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 	meter := turnMeter{engine: e, thread: th, spec: modelSpec, diagnostics: provider.Diagnostics{Key: req.DiagnosticKey, TurnEpoch: epoch}}
 
 	var (
-		lastInputTokens int64
-		assistantText   strings.Builder
-		compacted       bool
-		steps           int
-		previousSteps   int
+		lastInputTokens         int64
+		assistantText           strings.Builder
+		compacted               bool
+		steps                   int
+		previousSteps           int
+		truncationContinuations int
 	)
+	turnStartedAt := req.TurnStartedAt
+	if !req.TurnDeadline.IsZero() && turnStartedAt.IsZero() {
+		turnStartedAt = time.Now()
+	}
 	if req.Resume != nil {
 		lastInputTokens = req.Resume.LastInputTokens
 		previousSteps = req.Resume.Steps
@@ -487,7 +512,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			lastInputTokens = resp.ContextInputTokens
 		}
 		truncated := provider.IsTruncatedStopReason(resp.StopReason)
+		hadToolCalls := false
 		if truncated {
+			hadToolCalls = hasToolCallBlocks(resp.Blocks)
 			resp = partialAssistantResponse(resp)
 		}
 
@@ -518,8 +545,28 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		if truncated {
+			if !hadToolCalls && len(savedBlocks) > 0 && isOutputTokenTruncation(resp.StopReason) && truncationContinuations < maxTruncationContinuations {
+				truncationContinuations++
+				contText := "Your previous response hit the output token limit and was truncated. Continue directly from where you left off without repeating earlier text."
+				if footer := formatTurnBudgetFooter(turnBudgetSignal{
+					startedAt:     turnStartedAt,
+					deadline:      req.TurnDeadline,
+					steps:         steps,
+					localMaxSteps: e.cfg.MaxStepsPerTurn,
+					budget:        budget,
+					reserve:       reserve,
+				}); footer != "" {
+					contText += "\n" + footer
+				}
+				if err := journal.appendUser(runCtx, buildUserBlocks(contText, nil)); err != nil {
+					return finishErr(err)
+				}
+				heartbeat("truncation_resume")
+				continue
+			}
 			return finishErr(fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
 		}
+		truncationContinuations = 0
 
 		// Collect local tool calls (hosted tools were already executed server-side by the LLM provider).
 		var calls []schema.ContentBlock
@@ -541,6 +588,24 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}
 			results, toolUsage := e.executeToolCalls(toolCtx, th.ID, epoch, calls)
 			meter.total.Add(toolUsage)
+			if len(results) > 0 {
+				if footer := formatTurnBudgetFooter(turnBudgetSignal{
+					startedAt:     turnStartedAt,
+					deadline:      req.TurnDeadline,
+					steps:         steps,
+					localMaxSteps: e.cfg.MaxStepsPerTurn,
+					budget:        budget,
+					reserve:       reserve,
+					usedSubagent:  batchIncludesSubagent(calls),
+				}); footer != "" {
+					last := &results[len(results)-1]
+					if last.Output == "" {
+						last.Output = footer
+					} else {
+						last.Output += "\n" + footer
+					}
+				}
+			}
 			// Finish recording any side effects even if the turn was cancelled in the tool batch.
 			saveCtx, stopSaving := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
 			err := journal.append(saveCtx, schema.Message{

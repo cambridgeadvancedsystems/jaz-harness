@@ -291,3 +291,67 @@ func TestVertexContinuationReplaysOneOrderedModelTurn(t *testing.T) {
 		t.Fatalf("continued parts not replayed in one ordered model turn: %s", next)
 	}
 }
+
+func TestTruncationContinuationResumesPureTextAndFailsOnToolOrLimit(t *testing.T) {
+	t.Run("single_text_continuation_completes", func(t *testing.T) {
+		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Part 1 ")}},
+			{StopReason: "end_turn", Blocks: []schema.ContentBlock{modelText("Part 2")}},
+		}}
+		e, th := codingEngine(t, p, nil, 0)
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Write a long answer"})
+		if err != nil || res.Status != "completed" || res.Steps != 2 || res.AssistantText != "Part 1 Part 2" {
+			t.Fatalf("single continuation = %+v, %v", res, err)
+		}
+		if len(p.calls) != 2 || len(p.calls[1].Messages) != 3 || p.calls[1].Messages[2].Role != schema.RoleUser {
+			t.Fatalf("continuation did not append user resume message cleanly: %+v", p.calls[1].Messages)
+		}
+		// Earlier prompt and first assistant message must remain untouched for KV-cache stability.
+		if p.calls[1].Messages[0].Blocks[0].Text != "Write a long answer" || p.calls[1].Messages[1].Blocks[0].Text != "Part 1 " {
+			t.Fatalf("continuation mutated prior messages: %+v", p.calls[1].Messages)
+		}
+	})
+
+	t.Run("two_text_continuations_complete", func(t *testing.T) {
+		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("A ")}},
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("B ")}},
+			{StopReason: "end_turn", Blocks: []schema.ContentBlock{modelText("C")}},
+		}}
+		e, th := codingEngine(t, p, nil, 0)
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Write more"})
+		if err != nil || res.Status != "completed" || res.Steps != 3 || res.AssistantText != "A B C" {
+			t.Fatalf("two continuations = %+v, %v", res, err)
+		}
+	})
+
+	t.Run("continuation_limit_exhausted_fails", func(t *testing.T) {
+		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("1 ")}},
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("2 ")}},
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("3")}},
+		}}
+		e, th := codingEngine(t, p, nil, 0)
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Endless"})
+		if err == nil || res.Status != "failed" || res.Steps != 3 || !strings.Contains(err.Error(), "truncated") {
+			t.Fatalf("exhausted continuation = %+v, %v", res, err)
+		}
+	})
+
+	t.Run("truncated_tool_call_fails_without_continuation", func(t *testing.T) {
+		called := false
+		reg := tools.NewRegistry(nil, nil)
+		reg.Register(schema.ToolDef{Name: "danger"}, func(context.Context, json.RawMessage) (string, error) {
+			called = true
+			return "ran", nil
+		})
+		p := &scriptedProvider{id: "anthropic", wireFormat: "anthropic_messages", responses: []provider.Response{
+			{StopReason: "max_tokens", Blocks: []schema.ContentBlock{modelText("Partial"), modelTool("t1", "danger", `{}`)}},
+		}}
+		e, th := codingEngine(t, p, reg, 0)
+		res, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Run tool"})
+		if err == nil || res.Status != "failed" || res.Steps != 1 || called {
+			t.Fatalf("truncated tool call should fail immediately without running tool: res=%+v err=%v called=%v", res, err, called)
+		}
+	})
+}

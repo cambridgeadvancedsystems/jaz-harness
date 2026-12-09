@@ -29,7 +29,7 @@ const (
 	BetaAdvancedToolUse  = "advanced-tool-use-2025-11-20"
 	BetaCompaction       = "compact-2026-01-12"
 	BetaInterleavedThink = "interleaved-thinking-2025-05-14"
-	defaultMaxTokens     = 16384
+	defaultMaxTokens     = 65536
 	maxCacheBreakpoints  = 4
 )
 
@@ -176,15 +176,27 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		maxTokens = defaultMaxTokens
 	}
 
-	thinkingBudget := mapThinkingBudget(req.ReasoningEffort)
 	forcedTool := req.ToolChoice != nil && (req.ToolChoice.Mode == "required" || req.ToolChoice.Mode == "tool")
-	if forcedTool {
-		thinkingBudget = 0
-	}
-	if thinkingBudget > 0 {
-		addBeta(BetaInterleavedThink)
-		if maxTokens <= thinkingBudget {
-			maxTokens = thinkingBudget + 8192
+	adaptiveModel := supportsAdaptiveThinking(req.Model)
+	outputEffort := ""
+	thinkingBudget := 0
+	thinkingEnabled := false
+	if adaptiveModel {
+		outputEffort = mapOutputEffort(req.ReasoningEffort)
+		if outputEffort != "" && !forcedTool {
+			thinkingEnabled = true
+		}
+	} else {
+		thinkingBudget = mapThinkingBudget(req.ReasoningEffort)
+		if forcedTool {
+			thinkingBudget = 0
+		}
+		if thinkingBudget > 0 {
+			thinkingEnabled = true
+			addBeta(BetaInterleavedThink)
+			if maxTokens <= thinkingBudget {
+				maxTokens = thinkingBudget + 8192
+			}
 		}
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
@@ -222,10 +234,16 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 	if tc := buildAnthropicToolChoice(req.ToolChoice); tc != nil {
 		out["tool_choice"] = tc
 	}
-	if thinkingBudget > 0 {
-		out["thinking"] = map[string]any{
-			"type":          "enabled",
-			"budget_tokens": thinkingBudget,
+	if thinkingEnabled {
+		if adaptiveModel {
+			out["thinking"] = map[string]any{
+				"type": "adaptive",
+			}
+		} else {
+			out["thinking"] = map[string]any{
+				"type":          "enabled",
+				"budget_tokens": thinkingBudget,
+			}
 		}
 	} else {
 		if req.Temperature != nil {
@@ -233,6 +251,11 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		}
 		if req.TopP != nil {
 			out["top_p"] = *req.TopP
+		}
+	}
+	if adaptiveModel && outputEffort != "" {
+		out["output_config"] = map[string]any{
+			"effort": outputEffort,
 		}
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
