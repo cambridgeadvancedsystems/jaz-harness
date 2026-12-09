@@ -15,21 +15,22 @@ import (
 )
 
 type ProfileConfig struct {
-	Provider       string // openai | codex_oauth | azure_openai | anthropic | vertex_anthropic | bedrock_anthropic | grok | xai | gemini | vertex | vertex_gemini | vertex_interactions | meta | llama | openrouter | bedrock_openai | openai_compat
-	BaseURL        string
-	APIKey         string
-	BearerAuth     bool              // Use Authorization: Bearer on Anthropic direct (e.g. OAuth or LLM relays)
-	RelayMode      bool              // Route through a native LLM relay using Bearer auth without cloud project metadata
-	GeminiSurface  gemini.APISurface // "generate_content" (default) | "interactions"
-	CodexOAuth     *auth.CodexOAuthManager
-	VertexProject  string
-	VertexLocation string
-	GCPTokenSource anthropic.TokenSource
-	AWS            auth.AWSCredentials
-	HTTPReferer    string
-	AppTitle       string
-	ExtraHeaders   map[string]string
-	HTTPClient     *http.Client
+	Provider          string // openai | codex_oauth | azure_openai | anthropic | vertex_anthropic | bedrock_anthropic | grok | xai | gemini | vertex | vertex_gemini | vertex_interactions | meta | llama | openrouter | bedrock_openai | openai_compat
+	BaseURL           string
+	APIKey            string
+	BearerAuth        bool              // Use Authorization: Bearer on Anthropic direct (e.g. OAuth or LLM relays)
+	RelayMode         bool              // Route through a native LLM relay using Bearer auth without cloud project metadata
+	GeminiSurface     gemini.APISurface // "generate_content" (default) | "interactions"
+	CodexOAuth        *auth.CodexOAuthManager
+	VertexProject     string
+	VertexLocation    string
+	GCPTokenSource    anthropic.TokenSource
+	VertexCredentials gemini.VertexCredentialSource // Stable principal and token for direct Gemini on Vertex
+	AWS               auth.AWSCredentials
+	HTTPReferer       string
+	AppTitle          string
+	ExtraHeaders      map[string]string
+	HTTPClient        *http.Client
 }
 
 // New instantiates the exact native wire-protocol provider for ProfileConfig.
@@ -124,17 +125,18 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 			surface = gemini.SurfaceInteractions
 		}
 		return gemini.New(gemini.Config{
-			ProviderID:   "vertex",
-			Mode:         gemini.ModeVertex,
-			Surface:      surface,
-			BaseURL:      cfg.BaseURL,
-			APIKey:       cfg.APIKey,
-			Project:      cfg.VertexProject,
-			Location:     cfg.VertexLocation,
-			TokenSource:  ts,
-			RelayMode:    cfg.RelayMode,
-			ExtraHeaders: cfg.ExtraHeaders,
-			HTTPClient:   cfg.HTTPClient,
+			ProviderID:        "vertex",
+			Mode:              gemini.ModeVertex,
+			Surface:           surface,
+			BaseURL:           cfg.BaseURL,
+			APIKey:            cfg.APIKey,
+			Project:           cfg.VertexProject,
+			Location:          cfg.VertexLocation,
+			TokenSource:       ts,
+			VertexCredentials: cfg.VertexCredentials,
+			RelayMode:         cfg.RelayMode,
+			ExtraHeaders:      cfg.ExtraHeaders,
+			HTTPClient:        cfg.HTTPClient,
 		}), nil
 	case "meta", "llama":
 		return openaicompat.New(openaicompat.Config{

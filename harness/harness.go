@@ -327,7 +327,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 	if err := journal.repairInterruptedTools(runCtx); err != nil {
 		return finishErr(err)
 	}
-	if err := journal.appendUser(runCtx, e.turnInput(th, req)); err != nil {
+	if err := journal.appendUser(runCtx, e.turnInput(req)); err != nil {
 		return finishErr(err)
 	}
 

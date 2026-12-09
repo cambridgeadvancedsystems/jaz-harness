@@ -80,13 +80,13 @@ func TestStaticPrefixWireInvariance(t *testing.T) {
 				}, st, ps, reg, sk, nil)
 			}
 			e := makeEngine([]string{"lookup", "zeta", "alpha"}, "old-skill")
-			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: tt.name, SystemPrompt: "old private memory"})
+			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: tt.name, SystemPrompt: "static thread policy"})
 			if err != nil {
 				t.Fatal(err)
 			}
 			req := harness.TurnRequest{
 				ThreadID: th.ID, Prompt: "first private prompt",
-				Context:       []harness.TurnContext{{Text: "clock 23:59:59"}, {Text: "old device / old task"}},
+				Context:       []harness.TurnContext{{Text: "clock 23:59:59"}, {Text: "old private memory"}, {Text: "old device / old task"}},
 				DiagnosticKey: []byte("wire-fixture-key"),
 				Images:        []schema.ImageSource{{Base64: "aW1hZ2U=", MediaType: "image/png"}},
 			}
@@ -98,23 +98,18 @@ func TestStaticPrefixWireInvariance(t *testing.T) {
 			if len(first.Requests) != 1 || first.Requests[0].Usage.Reported&schema.UsageCacheRead == 0 {
 				t.Fatalf("first request lost explicit zero cache reads: %+v", first.Requests)
 			}
-			thread, err := st.GetThread(t.Context(), th.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			thread.SystemPrompt = "new private memory"
-			if err := st.UpdateThread(t.Context(), thread); err != nil {
-				t.Fatal(err)
-			}
 			e = makeEngine([]string{"alpha", "zeta", "lookup"}, "new-skill")
 			req.Prompt = "second private prompt"
-			req.Context = []harness.TurnContext{{Text: "clock 00:00:00"}, {Text: "new device / new task"}}
+			req.Context = []harness.TurnContext{{Text: "clock 00:00:00"}, {Text: "new private memory"}, {Text: "new device / new task"}}
 			req.Images = nil
 			second, err := e.RunTurn(t.Context(), req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			after := <-requests
+			if !bytes.Contains(after[tt.policy], []byte("static thread policy")) || bytes.Contains(after[tt.history], []byte("static thread policy")) {
+				t.Fatal("thread system prompt escaped the system prefix")
+			}
 			for _, field := range []string{tt.policy, "tools", "toolConfig", "tool_choice", "parallel_tool_calls"} {
 				if !bytes.Equal(before[field], after[field]) {
 					t.Fatalf("%s mutated\nbefore %s\nafter  %s", field, before[field], after[field])

@@ -14,11 +14,16 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/store"
 )
 
-type echoProvider struct{}
+type echoProvider struct {
+	requests chan<- provider.Request
+}
 
 func (echoProvider) ID() string         { return "echo" }
 func (echoProvider) WireFormat() string { return "echo" }
-func (echoProvider) Stream(_ context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
+func (p echoProvider) Stream(_ context.Context, req provider.Request, emit provider.StreamCallback) (provider.Response, error) {
+	if p.requests != nil {
+		p.requests <- req
+	}
 	last := req.Messages[len(req.Messages)-1].TextContent()
 	reply := "echo:" + last
 	if emit != nil {
@@ -30,6 +35,35 @@ func (echoProvider) Stream(_ context.Context, req provider.Request, emit provide
 		Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: reply}},
 		Usage:  schema.Usage{InputTokens: 10, OutputTokens: 5},
 	}, nil
+}
+
+func TestHTTPThreadSystemPromptStaysInStaticPrefix(t *testing.T) {
+	requests := make(chan provider.Request, 2)
+	reg := provider.NewRegistry()
+	reg.Register("echo", echoProvider{requests: requests})
+	engine := harness.New(harness.Config{BaseSystemPrompt: "base instructions"}, store.NewMemoryStore(), reg, nil, nil, nil)
+	srv := httptest.NewServer(server.New(server.Config{}, engine).Handler())
+	defer srv.Close()
+	client := server.NewClient(srv.URL, "", srv.Client())
+	thread, err := client.CreateThread(t.Context(), schema.Thread{Provider: "echo", Model: "m1", SystemPrompt: "thread instructions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prompt := range []string{"first request", "second request"} {
+		result, err := client.RunTurn(t.Context(), thread.ID, prompt, false)
+		if err != nil || result.AssistantText != "echo:"+prompt {
+			t.Fatalf("RunTurn(%q): result=%+v err=%v", prompt, result, err)
+		}
+		req := <-requests
+		if req.Prefix == nil || req.Prefix.Policy.Instructions != "base instructions\n\nthread instructions" {
+			t.Fatalf("system prefix = %+v", req.Prefix)
+		}
+		for _, message := range req.Messages {
+			if strings.Contains(message.TextContent(), "thread instructions") {
+				t.Fatalf("thread instructions leaked into %s history", message.Role)
+			}
+		}
+	}
 }
 
 func TestClientServerHTTPAndSSEReplay(t *testing.T) {

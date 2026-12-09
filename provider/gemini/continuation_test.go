@@ -34,6 +34,7 @@ func TestContinuationWireTokenAndUsage(t *testing.T) {
 	} {
 		t.Run(string(tt.surface), func(t *testing.T) {
 			bodies := make(chan map[string]json.RawMessage, 3)
+			bearers := make(chan string, 3)
 			var calls atomic.Int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var sent map[string]json.RawMessage
@@ -43,6 +44,7 @@ func TestContinuationWireTokenAndUsage(t *testing.T) {
 					return
 				}
 				bodies <- sent
+				bearers <- r.Header.Get("Authorization")
 				msg := tt.first
 				if calls.Add(1) > 1 {
 					msg = tt.second
@@ -50,11 +52,11 @@ func TestContinuationWireTokenAndUsage(t *testing.T) {
 				fmt.Fprintf(w, "data: %s\n\n", msg)
 			}))
 			defer srv.Close()
-			credential := "token-a"
+			credentials := VertexCredentials{AccessToken: "first-token", Principal: "principal-a"}
 			client := New(Config{
 				Mode: ModeVertex, Surface: tt.surface, Project: "project", BaseURL: srv.URL,
-				TokenSource: func(context.Context) (string, error) { return credential, nil },
-				HTTPClient:  srv.Client(),
+				VertexCredentials: func(context.Context) (VertexCredentials, error) { return credentials, nil },
+				HTTPClient:        srv.Client(),
 			})
 			req := provider.Request{
 				ThreadID: "thread", Model: DefaultModel,
@@ -68,11 +70,11 @@ func TestContinuationWireTokenAndUsage(t *testing.T) {
 			req.Metadata = map[string]string{"continuation_token": first.ContinuationToken}
 			req.ContinuationScope = first.Native.ReplayScope
 			req.Diagnostics.Kind = "continuation"
-			credential = "changed-owner"
+			credentials = VertexCredentials{AccessToken: "other-token", Principal: "principal-b"}
 			if _, err := client.Stream(t.Context(), req, nil); err == nil || calls.Load() != 1 {
 				t.Fatal("continuation token reached a different authenticated scope")
 			}
-			credential = "token-a"
+			credentials = VertexCredentials{AccessToken: "refreshed-token", Principal: "principal-a"}
 			second, err := client.Stream(t.Context(), req, nil)
 			if err == nil || second.Usage.InputTokens != 15 || second.Usage.CachedInputTokens != 12 ||
 				len(second.Requests) != 1 || second.Requests[0].Outcome != "stream_error" ||
@@ -80,6 +82,9 @@ func TestContinuationWireTokenAndUsage(t *testing.T) {
 				t.Fatalf("failed segment lost partial usage: %+v / %v", second, err)
 			}
 			original, continued := <-bodies, <-bodies
+			if a, b := <-bearers, <-bearers; a != "Bearer first-token" || b != "Bearer refreshed-token" {
+				t.Fatalf("continuation request used unexpected Authorization headers: %q, %q", a, b)
+			}
 			if got := string(continued[tt.tokenKey]); got != `"protected-token"` {
 				t.Fatalf("continuation token = %s", got)
 			}

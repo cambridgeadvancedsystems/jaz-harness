@@ -36,6 +36,7 @@ func (e *Engine) turnPrefix(th schema.Thread, req TurnRequest, p provider.Provid
 		}
 		policy = *req.Policy
 	}
+	policy = threadPolicy(policy, th, req.AuthorizationScope)
 	if req.Manifest != nil {
 		return provider.PromptPrefix{Policy: policy, Manifest: *req.Manifest}, nil
 	}
@@ -49,16 +50,27 @@ func (e *Engine) turnPrefix(th schema.Thread, req TurnRequest, p provider.Provid
 	return provider.PromptPrefix{Policy: policy, Manifest: manifest}, err
 }
 
-func (e *Engine) turnInput(th schema.Thread, req TurnRequest) []schema.ContentBlock {
+func threadPolicy(policy provider.StablePolicy, th schema.Thread, authorizationScope string) provider.StablePolicy {
+	instructions := strings.TrimSpace(th.SystemPrompt)
+	if authorizationScope != "" || instructions == "" {
+		return policy
+	}
+	if policy.Instructions != "" {
+		policy.Instructions += "\n\n"
+	}
+	policy.Instructions += instructions
+	return policy
+}
+
+func (e *Engine) turnInput(req TurnRequest) []schema.ContentBlock {
 	var blocks []schema.ContentBlock
 	appendText := func(text string) {
 		if strings.TrimSpace(text) != "" {
 			blocks = append(blocks, schema.ContentBlock{Type: schema.BlockText, Text: text})
 		}
 	}
-	// Legacy unscoped callers still snapshot thread text and the skill list.
+	// Legacy unscoped callers still snapshot the dynamic skill list.
 	if req.Resume == nil && req.AuthorizationScope == "" {
-		appendText(th.SystemPrompt)
 		appendText(e.skills.RenderPromptIndex())
 	}
 	for _, section := range req.Context {
