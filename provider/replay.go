@@ -6,9 +6,47 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
+
+// RelayOwnerScope returns a stable replay owner when relayMode is true and
+// relayOwner is non-empty, replacing rotating per-turn relay credentials
+// (APIKey and auth ExtraHeaders like X-Jaz-LLM-Token / Authorization /
+// x-api-key) while retaining non-secret ExtraHeaders and extra identity parts.
+// Returns ("", false) when RelayOwner is not active so callers preserve exact
+// legacy credential hashing.
+func RelayOwnerScope(relayMode bool, relayOwner string, extraHeaders map[string]string, extra ...string) (string, bool) {
+	trimmed := strings.TrimSpace(relayOwner)
+	if !relayMode || trimmed == "" {
+		return "", false
+	}
+	var filtered map[string]string
+	for k, v := range extraHeaders {
+		if isRelayAuthHeader(k) {
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string]string, len(extraHeaders))
+		}
+		filtered[k] = v
+	}
+	headers, _ := json.Marshal(filtered)
+	parts := make([]string, 0, 3+len(extra))
+	parts = append(parts, "relay_owner/v1", trimmed, string(headers))
+	parts = append(parts, extra...)
+	return ReplayScope(parts...), true
+}
+
+func isRelayAuthHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "x-jaz-llm-token", "authorization", "x-api-key", "proxy-authorization", "x-goog-api-key":
+		return true
+	default:
+		return false
+	}
+}
 
 // ReplayScope binds native state to the provider route, logical model, thread,
 // and authenticated owner. The returned value is internal replay metadata.

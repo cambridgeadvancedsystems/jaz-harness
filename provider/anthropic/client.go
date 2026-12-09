@@ -51,6 +51,7 @@ type Config struct {
 	APIKey         string // Anthropic API key, or relay Bearer token when BearerAuth/RelayMode is true
 	BearerAuth     bool   // Send Authorization: Bearer instead of x-api-key (for OAuth or LLM relays)
 	RelayMode      bool   // Talk through a native LLM relay using Bearer auth without requiring VertexProject
+	RelayOwner     string // Stable credential-owner identity for replay affinity across rotating relay tokens
 	VertexProject  string
 	VertexLocation string
 	VertexToken    TokenSource
@@ -361,12 +362,15 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			return out, err
 		}
 	}
-	ownerCredential := credential
-	if req.AuthorizationScope != "" && c.cfg.RelayMode {
-		ownerCredential = ""
+	owner, ok := provider.RelayOwnerScope(c.cfg.RelayMode, c.cfg.RelayOwner, c.cfg.ExtraHeaders, c.cfg.AWS.AccessKeyID)
+	if !ok {
+		ownerCredential := credential
+		if req.AuthorizationScope != "" && c.cfg.RelayMode {
+			ownerCredential = ""
+		}
+		headers, _ := json.Marshal(c.cfg.ExtraHeaders)
+		owner = provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
 	}
-	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
 	route := provider.ReplayScope(endpoint, string(c.cfg.Mode), c.cfg.APIVersion)
 	scope := req.ReplayScope(c.ID(), WireFormat, route, owner)
 	wireReq := req
