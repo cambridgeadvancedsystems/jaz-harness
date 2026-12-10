@@ -37,9 +37,15 @@ type Config struct {
 	KillGracePeriod      time.Duration
 	KillOnDisconnect     *bool
 	CheckOrigin          func(*http.Request) bool
-	PrepareCommand       func(*exec.Cmd, map[string]string) error
-	WaitCommand          func(*exec.Cmd) error
+	CommandPolicy        *CommandPolicy
 	WorkspaceAccess      *executor.WorkspaceAccess
+}
+
+// CommandPolicy prepares a command before start and owns descendant cleanup
+// before reaping its leader. On cancellation the server kills only the leader.
+type CommandPolicy struct {
+	Prepare func(*exec.Cmd, map[string]string) error
+	Wait    func(*exec.Cmd) error
 }
 
 // Server exposes filesystem and process-lifecycle operations over authenticated
@@ -63,6 +69,9 @@ type Server struct {
 // New constructs a validated Server. By default, authentication fails closed
 // unless Token or TokenSHA256 is provided, or AllowUnauthenticated is true.
 func New(cfg Config) (*Server, error) {
+	if policy := cfg.CommandPolicy; policy != nil && (policy.Prepare == nil || policy.Wait == nil) {
+		return nil, errors.New("command policy requires prepare and wait")
+	}
 	auth, err := newTokenAuthenticator(cfg.Token, cfg.TokenSHA256, cfg.AllowUnauthenticated)
 	if err != nil {
 		return nil, err

@@ -59,3 +59,37 @@ func TestQueuedWorkspaceMutationHonorsCancellation(t *testing.T) {
 		t.Fatalf("file after cancellation = %q, %v", raw, err)
 	}
 }
+
+func TestGuardedWorkspaceMutationUsesAuthorizedName(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, name := range []string{"request.txt", "approved.txt"} {
+		if err := root.WriteFile(name, []byte("before"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspace := NewRootedWorkspaceFS(&WorkspaceAccess{
+		Root: root,
+		Resolve: func(string, FileAccess) (string, error) {
+			return "approved.txt", nil
+		},
+	}, 0, 0)
+	replacement := "after"
+	request := WorkspaceRequest{Operation: WorkspaceEdit, Path: "request.txt", OldText: "before", NewText: &replacement}
+	if _, err := workspace.RunWorkspace(t.Context(), request); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("edit with a different authorized path = %v", err)
+	}
+	request.Path = "approved.txt"
+	if _, err := workspace.RunWorkspace(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"request.txt": "before", "approved.txt": "after"} {
+		data, err := root.ReadFile(name)
+		if err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v", name, data, err)
+		}
+	}
+}

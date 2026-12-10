@@ -54,6 +54,7 @@ type managedProcess struct {
 	createdAt   time.Time
 
 	waitDoneCh chan struct{}
+	waitTree   func(*exec.Cmd) error
 	killGrace  time.Duration
 	killOnce   sync.Once
 }
@@ -242,7 +243,11 @@ func (p *managedProcess) snapshotLocked(afterSeq uint64, maxBytes int) (processR
 // of deadlocking on stdinMu.
 func (p *managedProcess) terminate() {
 	p.killOnce.Do(func() {
-		terminateProcessGroup(p.cmd, p.pid, p.killGrace, p.waitDoneCh)
+		if p.waitTree == nil {
+			terminateProcessGroup(p.cmd, p.pid, p.killGrace, p.waitDoneCh)
+		} else {
+			_ = p.cmd.Process.Kill()
+		}
 		p.closeStdin()
 	})
 }
@@ -261,8 +266,7 @@ func (w procStreamWriter) Write(p []byte) (int, error) {
 const DefaultMaxExecTimeout = 30 * time.Minute
 
 type processManager struct {
-	prepareCommand func(*exec.Cmd, map[string]string) error
-	waitCommand    func(*exec.Cmd) error
+	commandPolicy  *CommandPolicy
 	fs             *fsService
 	maxOutputBytes int
 	maxProcesses   int
@@ -290,14 +294,9 @@ func newProcessManager(fsSvc *fsService, cfg Config) *processManager {
 	if killGrace <= 0 {
 		killGrace = DefaultKillGracePeriod
 	}
-	wait := cfg.WaitCommand
-	if wait == nil {
-		wait = (*exec.Cmd).Wait
-	}
 	return &processManager{
 		fs:             fsSvc,
-		waitCommand:    wait,
-		prepareCommand: cfg.PrepareCommand,
+		commandPolicy:  cfg.CommandPolicy,
 		maxOutputBytes: maxOutputBytes,
 		maxProcesses:   maxProcesses,
 		maxExecTimeout: maxExecTimeout,
@@ -342,9 +341,9 @@ func (m *processManager) buildCommand(command string, args []string, shell bool,
 	cmd.Dir = resolvedCwd
 	cmd.WaitDelay = 500 * time.Millisecond
 	configureProcessGroup(cmd)
-	if m.prepareCommand == nil {
+	if m.commandPolicy == nil {
 		cmd.Env = childEnv(cmd, env)
-	} else if err := m.prepareCommand(cmd, env); err != nil {
+	} else if err := m.commandPolicy.Prepare(cmd, env); err != nil {
 		return nil, mapFSError(err)
 	}
 	return cmd, nil
@@ -458,6 +457,30 @@ func (m *processManager) execTimeout(timeoutMS int64) time.Duration {
 	return time.Duration(timeoutMS) * time.Millisecond
 }
 
+func (m *processManager) newProcess(id, sessionID string, cmd *exec.Cmd) *managedProcess {
+	proc := &managedProcess{
+		id:         id,
+		sessionID:  sessionID,
+		cmd:        cmd,
+		notifyCh:   make(chan struct{}),
+		createdAt:  time.Now(),
+		waitDoneCh: make(chan struct{}),
+		killGrace:  m.killGrace,
+	}
+	if m.commandPolicy != nil {
+		proc.waitTree = m.commandPolicy.Wait
+	}
+	return proc
+}
+
+func (p *managedProcess) wait() error {
+	defer close(p.waitDoneCh)
+	if p.waitTree != nil {
+		return p.waitTree(p.cmd)
+	}
+	return p.cmd.Wait()
+}
+
 func (m *processManager) execSync(ctx context.Context, sessionID string, params processExecParams) (processExecResult, *rpcErrorBody) {
 	cmd, errBody := m.buildCommand(params.Command, params.Args, params.Shell, params.Cwd, params.Env)
 	if errBody != nil {
@@ -476,15 +499,7 @@ func (m *processManager) execSync(ctx context.Context, sessionID string, params 
 	if procID == "" {
 		procID = "exec_" + uuid.NewString()[:8]
 	}
-	proc := &managedProcess{
-		id:         procID,
-		sessionID:  sessionID,
-		cmd:        cmd,
-		notifyCh:   make(chan struct{}),
-		createdAt:  time.Now(),
-		waitDoneCh: make(chan struct{}),
-		killGrace:  m.killGrace,
-	}
+	proc := m.newProcess(procID, sessionID, cmd)
 	if errBody := m.registerAndStart(ctx, proc); errBody != nil {
 		return processExecResult{}, errBody
 	}
@@ -503,8 +518,7 @@ func (m *processManager) execSync(ctx context.Context, sessionID string, params 
 		}
 	}()
 
-	waitErr := m.waitCommand(cmd)
-	close(proc.waitDoneCh)
+	waitErr := proc.wait()
 	<-watchDone
 
 	m.mu.Lock()
@@ -551,19 +565,11 @@ func (m *processManager) start(ctx context.Context, sessionID string, params pro
 		stdinPipe = pipe
 	}
 
-	proc := &managedProcess{
-		id:          procID,
-		sessionID:   sessionID,
-		cmd:         cmd,
-		pipeStdin:   params.PipeStdin,
-		stdin:       stdinPipe,
-		emit:        emit,
-		notifyCh:    make(chan struct{}),
-		maxRetained: m.maxOutputBytes * 2,
-		createdAt:   time.Now(),
-		waitDoneCh:  make(chan struct{}),
-		killGrace:   m.killGrace,
-	}
+	proc := m.newProcess(procID, sessionID, cmd)
+	proc.pipeStdin = params.PipeStdin
+	proc.stdin = stdinPipe
+	proc.emit = emit
+	proc.maxRetained = m.maxOutputBytes * 2
 	cmd.Stdout = procStreamWriter{proc: proc, stream: "stdout"}
 	cmd.Stderr = procStreamWriter{proc: proc, stream: "stderr"}
 
@@ -579,8 +585,7 @@ func (m *processManager) start(ctx context.Context, sessionID string, params pro
 }
 
 func (m *processManager) waitManaged(proc *managedProcess) {
-	waitErr := m.waitCommand(proc.cmd)
-	close(proc.waitDoneCh)
+	waitErr := proc.wait()
 
 	exitCode, failure := extractExitCode(waitErr)
 

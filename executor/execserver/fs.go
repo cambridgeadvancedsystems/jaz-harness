@@ -579,6 +579,9 @@ func (f *fsService) rename(oldRaw, newRaw string, createParents bool) *rpcErrorB
 		}
 	}
 	if f.access != nil {
+		if f.access.Rename == nil {
+			return &rpcErrorBody{Code: ErrCodePermission, Message: "guarded rename is disabled"}
+		}
 		oldDir, oldName, body := f.mutationDir(oldRaw, executor.FileDelete, false)
 		if body != nil {
 			return body
@@ -589,9 +592,6 @@ func (f *fsService) rename(oldRaw, newRaw string, createParents bool) *rpcErrorB
 			return body
 		}
 		defer newDir.Close()
-		if f.access.Rename == nil {
-			return &rpcErrorBody{Code: ErrCodePermission, Message: "guarded rename is disabled"}
-		}
 		return fileOperationError(f.access.Rename(oldDir, oldName, newDir, newName))
 	}
 	oldResolved, errBody := f.resolvePath(oldRaw)

@@ -86,9 +86,13 @@ func (w *WorkspaceFS) changeFiles(ctx context.Context, root *os.Root, p Workspac
 			if c.after == nil {
 				mode = FileDelete
 			}
-			name := path.Join(p.Scope, c.name)
-			if _, err := w.access.Resolve(filepath.FromSlash(name), mode); err != nil {
+			name := filepath.FromSlash(path.Join(p.Scope, c.name))
+			allowed, err := w.access.Resolve(name, mode)
+			if err != nil {
 				return WorkspaceResult{}, err
+			}
+			if allowed != name {
+				return WorkspaceResult{}, fmt.Errorf("%w: workspace path %q did not resolve to itself", fs.ErrPermission, name)
 			}
 		}
 	}
