@@ -36,22 +36,17 @@ func TestVertexReplayAfterCancelledModelStep(t *testing.T) {
 			vertexChunk(signedReply, "STOP"),
 		},
 	}
-	dir := t.TempDir()
+	st := store.NewMemoryStore()
 	toolInvocations := 0
 	reg := tools.NewRegistry(nil, nil)
 	reg.Register(schema.ToolDef{Name: "read", AlwaysLoad: true}, func(context.Context, json.RawMessage) (string, error) {
 		toolInvocations++
 		return "durable tool output", nil
 	})
-	open := func() *harness.Engine {
-		t.Helper()
-		st, err := store.NewFileStore(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
+	newEngine := func() *harness.Engine {
 		return newVertexReplayEngine(st, wire, reg, harness.Config{EnableNativeCache: true})
 	}
-	e := open()
+	e := newEngine()
 	th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex", Model: gemini.DefaultModel})
 	if err != nil {
 		t.Fatal(err)
@@ -71,14 +66,14 @@ func TestVertexReplayAfterCancelledModelStep(t *testing.T) {
 		t.Fatalf("cancelled step = %+v, %v", interrupted, err)
 	}
 
-	e = open()
+	e = newEngine()
 	_, err = e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Steer after cancellation"})
 	var apiErr *provider.APIError
 	if !errors.As(err, &apiErr) || !strings.Contains(apiErr.Body, "injected failure") {
 		t.Fatalf("steered request should reach the injected failure, got %v", err)
 	}
 	for _, prompt := range []string{"Retry one", "Retry two"} {
-		result, err := open().RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: prompt})
+		result, err := newEngine().RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: prompt})
 		if err != nil || result.Status != "completed" {
 			t.Fatalf("%s: %+v, %v", prompt, result, err)
 		}
@@ -136,20 +131,15 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 	for _, phase := range []string{"after durable results", "after interrupted call", "after partial results", "after trailing signed text", "after compaction"} {
 		t.Run(phase, func(t *testing.T) {
 			wire := &vertexReplay{}
-			dir := t.TempDir()
-			open := func() *harness.Engine {
-				t.Helper()
-				st, err := store.NewFileStore(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
+			st := store.NewMemoryStore()
+			newEngine := func() *harness.Engine {
 				return newVertexReplayEngine(st, wire, nil, harness.Config{
 					EnableNativeCache: true,
 					CompactionConfig:  compact.Config{TailMessages: 1},
 				})
 			}
 
-			e := open()
+			e := newEngine()
 			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex", TurnEpoch: 4})
 			if err != nil {
 				t.Fatal(err)
@@ -216,7 +206,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 				wantNative = ""
 			}
 			wire.replies = append(wire.replies, vertexChunk(`{"text":"Resumed"}`, "STOP"))
-			e = open()
+			e = newEngine()
 			result, err := e.RunTurn(t.Context(), harness.TurnRequest{
 				ThreadID: th.ID,
 				Resume:   &harness.TurnContinuation{Steps: 1},
@@ -244,7 +234,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 			}
 			if phase == "after trailing signed text" {
 				wire.replies = append(wire.replies, vertexChunk(signedReply, "STOP"))
-				followup, err := open().RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Follow up"})
+				followup, err := newEngine().RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Follow up"})
 				if err != nil || followup.Status != "completed" {
 					t.Fatalf("follow-up after recovery = %+v, %v", followup, err)
 				}

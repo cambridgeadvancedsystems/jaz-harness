@@ -156,9 +156,9 @@ func TestLiveProviders(t *testing.T) {
 	}
 }
 
-// TestLiveCacheAndContinuity verifies real multi-turn continuation, cold
-// FileStore reload, KV/prompt-cache hits (CachedInputTokens > 0), and combined
-// hosted + custom tools across Codex OAuth and Vertex Gemini 4 surfaces.
+// TestLiveCacheAndContinuity verifies multi-turn replay across fresh engines,
+// prompt-cache hits, and combined hosted and custom tools on Codex OAuth and
+// Vertex Gemini 4.
 func TestLiveCacheAndContinuity(t *testing.T) {
 	if os.Getenv("JAZ_HARNESS_LIVE") != "1" {
 		t.Skip("set JAZ_HARNESS_LIVE=1 to run live cache and continuity tests")
@@ -183,14 +183,10 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dataDir := t.TempDir()
+		st := store.NewMemoryStore()
 		sysPrompt := buildStablePrefix(1800, fmt.Sprintf("codex-%d", time.Now().UnixNano()))
 
 		newEng := func() *harness.Engine {
-			st, serr := store.NewFileStore(dataDir)
-			if serr != nil {
-				t.Fatal(serr)
-			}
 			reg := provider.NewRegistry()
 			reg.Register("codex_oauth", p)
 			return harness.New(harness.Config{EnableNativeCache: true}, st, reg, nil, nil, nil)
@@ -214,7 +210,6 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 			t.Fatalf("turn 1 failed: %v", err)
 		}
 
-		// Cold FileStore reload into a fresh Engine instance.
 		eng2 := newEng()
 		r2, err := eng2.RunTurn(ctx, harness.TurnRequest{
 			ThreadID: th.ID,
@@ -224,7 +219,7 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 			t.Fatalf("turn 2 failed: %v", err)
 		}
 		if !strings.Contains(r2.AssistantText, "ORBITAL-7741") {
-			t.Fatalf("turn 2 lost recall after cold reload: %q", r2.AssistantText)
+			t.Fatalf("turn 2 lost recall in a fresh engine: %q", r2.AssistantText)
 		}
 
 		eng3 := newEng()
@@ -275,15 +270,11 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		dataDir := t.TempDir()
+		st := store.NewMemoryStore()
 		sysPrompt := buildStablePrefix(4800, fmt.Sprintf("gem-%s-%d", surface, time.Now().UnixNano()))
 		var toolInvocations atomic.Int32
 
 		newEng := func() *harness.Engine {
-			st, serr := store.NewFileStore(dataDir)
-			if serr != nil {
-				t.Fatal(serr)
-			}
 			reg := provider.NewRegistry()
 			reg.Register("vertex", p)
 			toolReg := tools.NewRegistry(nil, nil)
@@ -326,7 +317,6 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 			t.Fatalf("%s/%s turn 1 did not execute custom tool cleanly: calls=%d text=%q", surface, model, toolInvocations.Load(), r1.AssistantText)
 		}
 
-		// Cold FileStore reload -> Turn 2: recall codeword AND exercise hosted google_search alongside custom tool schema.
 		eng2 := newEng()
 		r2, err := eng2.RunTurn(ctx, harness.TurnRequest{
 			ThreadID:        th.ID,
@@ -337,10 +327,9 @@ func TestLiveCacheAndContinuity(t *testing.T) {
 			t.Fatalf("%s/%s turn 2 failed: %v", surface, model, err)
 		}
 		if !strings.Contains(r2.AssistantText, codeword) || !strings.Contains(r2.AssistantText, "B-12") {
-			t.Fatalf("%s/%s turn 2 lost recall after cold FileStore reload: text=%q", surface, model, r2.AssistantText)
+			t.Fatalf("%s/%s turn 2 lost recall in a fresh engine: text=%q", surface, model, r2.AssistantText)
 		}
 
-		// Cold FileStore reload -> Turn 3: short recall to verify steady-state implicit/durable cache hit.
 		eng3 := newEng()
 		r3, err := eng3.RunTurn(ctx, harness.TurnRequest{
 			ThreadID:        th.ID,

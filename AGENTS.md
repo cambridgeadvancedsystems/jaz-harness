@@ -19,7 +19,7 @@ Whenever adding, renaming, modifying, or removing any provider, native hosted to
 
 ## Latest Model & Upstream Harness Default Maintenance Rule
 
-Across **all** providers and harness surfaces (chat, reasoning, compaction, CLI defaults, and image generation), `jaz-harness` must track the **latest official vendor models** or **match upstream coding harnesses** (Codex, Claude Code, Grok CLI, and Antigravity / Vertex Gemini). Never leave superseded or deprecated models (such as `gpt-image-1.5`, `gemini-2.5-flash-image`, `grok-imagine-image`, or older flagship chat slugs) as package defaults.
+Across **all** providers and harness surfaces (chat, reasoning, compaction, and image generation), `jaz-harness` must track the **latest official vendor models** or **match upstream coding harnesses** (Codex, Claude Code, Grok CLI, and Antigravity / Vertex Gemini). Never leave superseded or deprecated models (such as `gpt-image-1.5`, `gemini-2.5-flash-image`, `grok-imagine-image`, or older flagship chat slugs) as package defaults.
 
 Whenever adding a provider, bumping model catalogs, or modifying `DefaultModel` / `DefaultImageModel`:
 
@@ -58,7 +58,7 @@ All overrides are clamped to at most 90% of `spec.ContextWindow` to preserve gen
 
 ## Core Architectural Invariants
 
-- **Idiomatic Go Root Layout:** Packages live directly at module root (`harness`, `provider/...`, `compact`, `tools`, `mcp`, `store`, `schema`, `executor`, `server`, `auth`, `skills`, `integration`) with CLI entrypoint in `cmd/jaz-harness`.
+- **Idiomatic Go Root Layout:** Packages live directly at module root (`harness`, `provider/...`, `compact`, `tools`, `mcp`, `store`, `schema`, `executor`, `auth`, `skills`, `integration`). The sandbox executor entrypoint lives in `cmd/jaz-exec-server`.
 - **KV-Cache Prefix Immutability:** Never mutate old messages or tool outputs in-place turn-by-turn before a durable `CompactionCheckpoint` is committed. Prefix bytes must stay byte-identical across steps until compaction commits.
 - **Compaction Output Safety:** Summary generation uses `DefaultSummaryMaxOutputTokens = 12288` (clamped to `spec.MaxOutputTokens`), detects `max_tokens`/`length` truncation, performs at most one bounded continuation pass, and fails closed (`compact.ErrSummaryTruncated`) rather than committing a half-clipped summary.
 - **Cross-Provider Compaction Safety:** Opaque provider compaction checkpoints (e.g., OpenAI `/responses/compact`) always carry a readable fallback digest (`compact.BuildFallbackSummary`), and `compact.ApplyCheckpoint` synthesizes one from replaced messages if missing, so switching providers mid-thread never drops context.

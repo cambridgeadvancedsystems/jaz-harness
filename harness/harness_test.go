@@ -42,12 +42,8 @@ func (p *scriptedProvider) Stream(_ context.Context, req provider.Request, emit 
 	return resp, nil
 }
 
-func TestEndToEndMultiProviderSwitchCompactionAndFilePersistence(t *testing.T) {
-	dataDir := t.TempDir()
-	st, err := store.NewFileStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestEndToEndMultiProviderSwitchAndCompaction(t *testing.T) {
+	st := store.NewMemoryStore()
 
 	pGemini := &scriptedProvider{
 		id:         "vertex",
@@ -140,13 +136,8 @@ func TestEndToEndMultiProviderSwitchCompactionAndFilePersistence(t *testing.T) {
 		t.Fatal("expected Gemini step 2 to receive verbatim NativeEnvelope")
 	}
 
-	// Simulate worker restart by opening a brand-new Engine on the same FileStore,
-	// then switch the thread mid-conversation from Gemini -> Anthropic!
-	st2, err := store.NewFileStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng2 := harness.New(harness.Config{EnableNativeCache: true}, st2, provReg, toolReg, cat, plugs)
+	// Switch the thread from Gemini to Anthropic in a fresh engine.
+	eng2 := harness.New(harness.Config{EnableNativeCache: true}, st, provReg, toolReg, cat, plugs)
 	res2, err := eng2.RunTurn(ctx, harness.TurnRequest{
 		ThreadID: th.ID,
 		Provider: "anthropic",
@@ -156,17 +147,22 @@ func TestEndToEndMultiProviderSwitchCompactionAndFilePersistence(t *testing.T) {
 	if err != nil || !strings.Contains(res2.AssistantText, "Continuing seamlessly on Claude") {
 		t.Fatalf("cross-provider turn 2 failed: err=%v res=%+v", err, res2)
 	}
-	// Verify Claude received all prior turns from disk!
-	if len(pClaude.calls) != 1 || len(pClaude.calls[0].Messages) < 4 {
-		t.Fatalf("expected Claude to receive full replayed history after restart, got %d msgs", len(pClaude.calls[0].Messages))
+	if len(pClaude.calls) != 1 {
+		t.Fatalf("expected one Claude request, got %d", len(pClaude.calls))
+	}
+	if len(pClaude.calls[0].Messages) < 4 {
+		t.Fatalf("expected Claude to receive the full replayed history, got %d messages", len(pClaude.calls[0].Messages))
 	}
 
 	// Add enough turns and verify compaction checkpoint replaces prefix cleanly.
 	for range 4 {
-		_, _ = st2.AppendMessage(ctx, th.ID, schema.Message{
+		_, err := st.AppendMessage(ctx, th.ID, schema.Message{
 			Role:   schema.RoleUser,
 			Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "filler"}},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	cp, did, err := eng2.CompactThread(ctx, th.ID)
 	if err != nil || !did || !strings.Contains(cp.SummaryText, "Summary:") {

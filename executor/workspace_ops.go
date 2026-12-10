@@ -128,6 +128,15 @@ func RelativeWorkspacePath(root, name string) (string, error) {
 	return WorkspacePath(name)
 }
 
+func isWindowsDrivePath(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	drive := s[0]
+	isLetter := (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+	return isLetter && (len(s) == 2 || s[2] == '/' || s[2] == '\\')
+}
+
 func (w *WorkspaceFS) RunWorkspace(ctx context.Context, p WorkspaceRequest) (WorkspaceResult, error) {
 	if err := ctx.Err(); err != nil {
 		return WorkspaceResult{}, err

@@ -4,8 +4,7 @@ import "strings"
 
 // Canonical default chat/reasoning and native image generation model IDs.
 // Every provider package re-exports these exact constants so compile-time
-// single-source-of-truth parity is guaranteed across schema, provider clients,
-// CLI defaults, and server discovery responses.
+// single-source-of-truth parity is guaranteed across schema and provider clients.
 const (
 	DefaultOpenAIModel        = "gpt-6.2-sol"
 	DefaultOpenAIImageModel   = "gpt-image-2.6-sunburst"

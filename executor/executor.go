@@ -23,6 +23,24 @@ type ExecResult struct {
 	Running   bool
 }
 
+// ExecOutputChunk is one retained output chunk returned by process/read.
+type ExecOutputChunk struct {
+	Seq    uint64 `json:"seq"`
+	Stream string `json:"stream"`
+	Data   []byte `json:"data"`
+}
+
+// ExecReadResult holds retained output and the current process state.
+type ExecReadResult struct {
+	Chunks        []ExecOutputChunk
+	NextSeq       uint64
+	Exited        bool
+	ExitCode      *int
+	Closed        bool
+	Failure       string
+	SandboxDenied bool
+}
+
 type FileEntry struct {
 	Name  string `json:"name"`
 	Path  string `json:"path"`
@@ -30,8 +48,18 @@ type FileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// Executor abstracts remote gVisor `codex exec-server` pods, paired-device
-// executors, and local dev sandboxes behind one uniform 0-pod-compatible API.
+// FileMetadata describes the result of fs/stat.
+type FileMetadata struct {
+	IsDirectory  bool   `json:"isDirectory"`
+	IsFile       bool   `json:"isFile"`
+	IsSymlink    bool   `json:"isSymlink"`
+	Size         uint64 `json:"size"`
+	CreatedAtMS  int64  `json:"createdAtMs"`
+	ModifiedAtMS int64  `json:"modifiedAtMs"`
+}
+
+// Executor provides process and file operations for local workspaces,
+// remote sandboxes, and paired devices.
 type Executor interface {
 	WorkspaceDir() string
 	ExecStart(ctx context.Context, req ExecRequest) (ExecResult, error)

@@ -1,6 +1,6 @@
 # jaz-harness
 
-Lightweight, zero-subprocess, multi-provider Go agent runtime and client/server daemon.
+Multi-provider Go agent runtime and sandbox executor.
 
 ## Package Layout
 
@@ -11,13 +11,11 @@ Idiomatic Go root packages under `github.com/cambridgeadvancedsystems/jaz-harnes
 - `compact` — KV-cache-safe durable compaction, truncation-aware summarization, configurable thresholds, and cross-provider fallback digests
 - `tools` — immutable eager core (`view_image`, `generate_image`, workspace tools) + strictly deferred MCP/plugin BM25 gateway + lazy workspace toolset
 - `mcp` — MCP 2025-11-25 Streamable HTTP / SSE / stdio client + embeddable SEP-2640 Skills over MCP server
-- `executor` — local rooted executor, pure-Go sandbox exec daemon/client (`executor/execserver`), and legacy `codex exec-server` client with capped output buffers
+- `executor` — local rooted executor and pure-Go sandbox exec daemon/client (`executor/execserver`) with capped output buffers
 - `schema` — canonical messages, lossless `NativeEnvelope`, multimodal tool results, and per-model specs / compaction defaults
-- `store` — pluggable `Store` interface with in-memory and durable JSONL `FileStore`
-- `server` — HTTP + SSE daemon (`?after_seq=` replay) and Go SDK client
+- `store` — pluggable `Store` interface and an in-memory implementation
 - `auth` — Codex OAuth device-code / refresh-token rotation + pure-Go AWS SigV4
 - `skills` — local, cloud snapshot, and SEP-2640 MCP skills catalog + plugin registry
-- `cmd/jaz-harness` — standalone CLI (`serve`, `run`, `login`)
 - `cmd/jaz-exec-server` — standalone pure-Go sandbox exec daemon (authenticated WebSocket JSON-RPC + `/healthz`)
 
 ## Native Provider Tool Matrix
@@ -65,11 +63,11 @@ Pass `provider.TurnState` for Codex sticky routing. The harness creates one per 
 - `grep` searches text with RE2, optional literal and case-insensitive matching, and a file glob. `glob` finds files using `*`, `?`, character classes and recursive `**`. Both accept a relative file or directory and a result limit, skip hidden descendants and symlinks, and mark capped output. Search uses a bounded Go filesystem walk.
 - `update_plan` accepts Codex-style `step` and `status` values and emits `plan_update` with a payload containing `plan: [{content, status}]` and optional `explanation`. Consumers can project that payload as the checklist on their session event.
 - `invoke_subagent` (`subagent` alias) runs a foreground child with its own transcript and cache key. Children inherit the parent model and cancellation. Up to four children run concurrently. A caller can set `max_steps` on a child or opt into a shared parent budget. Read-only children can search and read within the delegated directory. `TurnRequest.SubagentWritablePaths` lets hosts authorize narrower directory edits. Child status, output, steps and usage return as structured JSON. [Codex subagents](https://developers.openai.com/codex/subagents) · [Claude Code subagents](https://code.claude.com/docs/en/sub-agents)
-- Local and current Jaz executors support these workspace tools. The legacy Codex exec transport supports exact `edit_file`. Deploy the bundled `jaz-exec-server` alongside a remote harness to use the rooted `fs/workspace` RPC.
+- Local and remote Jaz executors support these workspace tools. Deploy `jaz-exec-server` alongside a remote harness to use the rooted `fs/workspace` RPC.
 
 ## Model Defaults & Upstream Parity
 
-Across **every** provider and harness surface (chat, reasoning, compaction, CLI, and image generation), `jaz-harness` tracks the latest official vendor models or matches upstream coding harnesses (**Codex**, **Claude Code**, **Grok CLI**, and **Antigravity / Vertex Gemini**). Callers can always override the model per thread, per turn, or per image request, and compaction runs on the active thread model using the per-model threshold recipe in [AGENTS.md](AGENTS.md).
+Across chat, reasoning, compaction, and image generation, `jaz-harness` tracks the latest official vendor models or matches upstream coding harnesses (**Codex**, **Claude Code**, **Grok CLI**, and **Antigravity / Vertex Gemini**). Callers can always override the model per thread, per turn, or per image request, and compaction runs on the active thread model using the per-model threshold recipe in [AGENTS.md](AGENTS.md).
 
 Canonical defaults are exported by each provider package (`DefaultModel`, `DefaultImageModel`, `openai.DefaultCodexImageModel`, `openaicompat.DefaultMetaModel`, `openaicompat.DefaultOpenRouterModel`) and unified in `schema.ProviderDefaults()` / `schema.DefaultModelForProvider()` / `schema.DefaultImageModelForProvider()` (verified November 2026):
 
@@ -121,7 +119,7 @@ go run ./cmd/jaz-exec-server \
 
 ```bash
 go test -race -count=1 ./...
-go run ./cmd/jaz-harness serve --addr :8090
+go build ./...
 ```
 
 ## License

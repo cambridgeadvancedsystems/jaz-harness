@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -41,7 +42,14 @@ func buildJazExecServerBinary(t *testing.T) string {
 
 func startRealJazExecServer(t *testing.T, binPath, wsDir, token string) (httpBase, wsURL string, stop func()) {
 	t.Helper()
-	addr := reserveLoopbackAddr(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("release loopback port: %v", err)
+	}
 	tokenHash := execserver.HashToken(token)
 
 	cmd := exec.Command(
