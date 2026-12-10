@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ type Config struct {
 	KillGracePeriod      time.Duration
 	KillOnDisconnect     *bool
 	CheckOrigin          func(*http.Request) bool
+	PrepareCommand       func(*exec.Cmd, map[string]string) error
+	WaitCommand          func(*exec.Cmd) error
+	WorkspaceAccess      *executor.WorkspaceAccess
 }
 
 // Server exposes filesystem and process-lifecycle operations over authenticated
@@ -63,7 +67,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	fsSvc, err := newFSService(cfg.WorkspaceDir, cfg.RestrictToWorkspace, cfg.MaxReadFileBytes, cfg.MaxWriteFileBytes)
+	fsSvc, err := newFSService(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +87,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		auth:             auth,
 		fs:               fsSvc,
-		procs:            newProcessManager(fsSvc, cfg.MaxOutputBytes, cfg.MaxProcesses, cfg.MaxExecTimeout, cfg.KillGracePeriod),
+		procs:            newProcessManager(fsSvc, cfg),
 		maxWSMessage:     maxWS,
 		killOnDisconnect: killOnDisconnect,
 		upgrader: websocket.Upgrader{
@@ -517,7 +521,7 @@ func (sess *wsSession) handleMethod(ctx context.Context, method string, params j
 		if err := decodeParams(params, &p); err != nil {
 			return nil, invalidParamsErr(err)
 		}
-		procID, errBody := sess.server.procs.start(sess.id, p, sess.sendNotify)
+		procID, errBody := sess.server.procs.start(sess.ctx, sess.id, p, sess.sendNotify)
 		if errBody != nil {
 			return nil, errBody
 		}

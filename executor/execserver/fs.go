@@ -17,6 +17,7 @@ const maxSymlinkHops = 40
 
 type fsService struct {
 	workspace           *executor.WorkspaceFS
+	access              *executor.WorkspaceAccess
 	workspaceDir        string
 	resolvedWorkspace   string
 	restrictToWorkspace bool
@@ -24,7 +25,15 @@ type fsService struct {
 	maxWriteBytes       int
 }
 
-func newFSService(workspaceDir string, restrict bool, maxReadBytes, maxWriteBytes int) (*fsService, error) {
+func newFSService(cfg Config) (*fsService, error) {
+	workspaceDir := cfg.WorkspaceDir
+	maxReadBytes, maxWriteBytes := cfg.MaxReadFileBytes, cfg.MaxWriteFileBytes
+	if cfg.WorkspaceAccess != nil {
+		if cfg.WorkspaceAccess.Root == nil || cfg.WorkspaceAccess.Resolve == nil {
+			return nil, errors.New("workspace access requires a root and path resolver")
+		}
+		workspaceDir = cfg.WorkspaceAccess.Root.Name()
+	}
 	if strings.TrimSpace(workspaceDir) == "" {
 		workspaceDir = "."
 	}
@@ -32,8 +41,10 @@ func newFSService(workspaceDir string, restrict bool, maxReadBytes, maxWriteByte
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace dir: %w", err)
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
-		return nil, fmt.Errorf("create workspace dir: %w", err)
+	if cfg.WorkspaceAccess == nil {
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return nil, fmt.Errorf("create workspace dir: %w", err)
+		}
 	}
 	resolvedWS := abs
 	if eval, err := filepath.EvalSymlinks(abs); err == nil {
@@ -45,17 +56,26 @@ func newFSService(workspaceDir string, restrict bool, maxReadBytes, maxWriteByte
 	if maxWriteBytes <= 0 {
 		maxWriteBytes = DefaultMaxWriteFileBytes
 	}
+	workspace := executor.NewWorkspaceFS(resolvedWS, maxReadBytes, maxWriteBytes)
+	if cfg.WorkspaceAccess != nil {
+		workspace = executor.NewRootedWorkspaceFS(cfg.WorkspaceAccess, maxReadBytes, maxWriteBytes)
+	}
 	return &fsService{
-		workspace:           executor.NewWorkspaceFS(resolvedWS, maxReadBytes, maxWriteBytes),
+		workspace:           workspace,
+		access:              cfg.WorkspaceAccess,
 		workspaceDir:        abs,
 		resolvedWorkspace:   resolvedWS,
-		restrictToWorkspace: restrict,
+		restrictToWorkspace: cfg.RestrictToWorkspace || cfg.WorkspaceAccess != nil,
 		maxReadBytes:        maxReadBytes,
 		maxWriteBytes:       maxWriteBytes,
 	}, nil
 }
 
 func (f *fsService) resolvePath(raw string) (string, *rpcErrorBody) {
+	if f.access != nil {
+		name, err := f.guardedPath(raw, executor.FileRead)
+		return filepath.Join(f.workspaceDir, name), err
+	}
 	if strings.ContainsRune(raw, 0) {
 		return "", &rpcErrorBody{
 			Code:    ErrCodeInvalidParams,
@@ -228,6 +248,38 @@ func (f *fsService) displayPath(absPath string) string {
 	return filepath.ToSlash(absPath)
 }
 
+func (f *fsService) guardedPath(raw string, access executor.FileAccess) (string, *rpcErrorBody) {
+	name, err := f.access.Resolve(raw, access)
+	if err != nil {
+		return "", mapFSError(err)
+	}
+	return name, nil
+}
+
+func (f *fsService) openReadPath(raw string) (string, func(string) (*os.File, error), *rpcErrorBody) {
+	if f.access != nil {
+		name, err := f.guardedPath(raw, executor.FileRead)
+		open := func(path string) (*os.File, error) {
+			return executor.OpenWorkspaceFile(f.access.Root, path)
+		}
+		return name, open, err
+	}
+	name, err := f.resolvePath(raw)
+	return name, os.Open, err
+}
+
+func (f *fsService) mutationDir(raw string, access executor.FileAccess, create bool) (*os.Root, string, *rpcErrorBody) {
+	name, body := f.guardedPath(raw, access)
+	if body != nil {
+		return nil, "", body
+	}
+	dir, err := executor.OpenMutationDir(f.access.Root, filepath.Dir(name), create, 0o755)
+	if err != nil {
+		return nil, "", mapFSError(err)
+	}
+	return dir, filepath.Base(name), nil
+}
+
 func (f *fsService) readFile(rawPath string, reqMaxBytes int) ([]byte, *rpcErrorBody) {
 	if strings.TrimSpace(rawPath) == "" {
 		return nil, &rpcErrorBody{
@@ -235,7 +287,7 @@ func (f *fsService) readFile(rawPath string, reqMaxBytes int) ([]byte, *rpcError
 			Message: "path is required",
 		}
 	}
-	resolved, errBody := f.resolvePath(rawPath)
+	resolved, open, errBody := f.openReadPath(rawPath)
 	if errBody != nil {
 		return nil, errBody
 	}
@@ -244,7 +296,7 @@ func (f *fsService) readFile(rawPath string, reqMaxBytes int) ([]byte, *rpcError
 		limit = reqMaxBytes
 	}
 
-	file, err := os.Open(resolved)
+	file, err := open(resolved)
 	if err != nil {
 		return nil, mapFSError(err)
 	}
@@ -254,10 +306,10 @@ func (f *fsService) readFile(rawPath string, reqMaxBytes int) ([]byte, *rpcError
 	if err != nil {
 		return nil, mapFSError(err)
 	}
-	if info.IsDir() {
+	if info.IsDir() || (f.access != nil && !info.Mode().IsRegular()) {
 		return nil, &rpcErrorBody{
 			Code:    ErrCodeInvalidParams,
-			Message: fmt.Sprintf("%q is a directory", rawPath),
+			Message: fmt.Sprintf("%q is not a regular file", rawPath),
 		}
 	}
 	if info.Size() > int64(limit) {
@@ -294,6 +346,18 @@ func (f *fsService) writeFile(rawPath string, data []byte, mode uint32, createPa
 			Message: fmt.Sprintf("write payload %d exceeds maximum write limit of %d bytes", len(data), f.maxWriteBytes),
 		}
 	}
+	perm := os.FileMode(0o644)
+	if mode != 0 {
+		perm = os.FileMode(mode) & os.ModePerm
+	}
+	if f.access != nil {
+		dir, name, body := f.mutationDir(rawPath, executor.FileWrite, createParents)
+		if body != nil {
+			return body
+		}
+		defer dir.Close()
+		return fileOperationError(executor.WriteWorkspaceFile(dir, name, data, perm))
+	}
 	resolved, errBody := f.resolvePath(rawPath)
 	if errBody != nil {
 		return errBody
@@ -315,11 +379,6 @@ func (f *fsService) writeFile(rawPath string, data []byte, mode uint32, createPa
 			}
 		}
 	}
-	perm := os.FileMode(0o644)
-	if mode != 0 {
-		perm = os.FileMode(mode) & os.ModePerm
-	}
-
 	if err := writeFileAtomic(resolved, data, perm); err != nil {
 		return mapFSError(err)
 	}
@@ -359,17 +418,25 @@ func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
 }
 
 func (f *fsService) listDir(rawPath string) ([]executor.FileEntry, *rpcErrorBody) {
-	resolved, errBody := f.resolvePath(rawPath)
+	resolved, open, errBody := f.openReadPath(rawPath)
 	if errBody != nil {
 		return nil, errBody
 	}
-	entries, err := os.ReadDir(resolved)
+	dir, err := open(resolved)
+	if err != nil {
+		return nil, mapFSError(err)
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return nil, mapFSError(err)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Name() < entries[j].Name()
 	})
+	if f.access != nil {
+		resolved = filepath.Join(f.workspaceDir, resolved)
+	}
 	out := make([]executor.FileEntry, 0, len(entries))
 	for _, entry := range entries {
 		var size int64
@@ -394,18 +461,26 @@ func (f *fsService) stat(rawPath string) (executor.FileMetadata, *rpcErrorBody) 
 			Message: "path is required",
 		}
 	}
-	resolved, errBody := f.resolvePath(rawPath)
+	lstat, stat := os.Lstat, os.Stat
+	resolve := f.resolvePath
+	if f.access != nil {
+		lstat, stat = f.access.Root.Lstat, f.access.Root.Stat
+		resolve = func(name string) (string, *rpcErrorBody) {
+			return f.guardedPath(name, executor.FileRead)
+		}
+	}
+	resolved, errBody := resolve(rawPath)
 	if errBody != nil {
 		return executor.FileMetadata{}, errBody
 	}
-	linfo, err := os.Lstat(resolved)
+	linfo, err := lstat(resolved)
 	if err != nil {
 		return executor.FileMetadata{}, mapFSError(err)
 	}
 	isSymlink := linfo.Mode()&os.ModeSymlink != 0
 	info := linfo
 	if isSymlink {
-		if targetInfo, statErr := os.Stat(resolved); statErr == nil {
+		if targetInfo, statErr := stat(resolved); statErr == nil {
 			info = targetInfo
 		}
 	}
@@ -427,18 +502,26 @@ func (f *fsService) mkdirAll(rawPath string, mode uint32) *rpcErrorBody {
 			Message: "path is required",
 		}
 	}
-	resolved, errBody := f.resolvePath(rawPath)
-	if errBody != nil {
-		return errBody
-	}
 	perm := os.FileMode(0o755)
 	if mode != 0 {
 		perm = os.FileMode(mode) & os.ModePerm
 	}
-	if err := os.MkdirAll(resolved, perm); err != nil {
-		return mapFSError(err)
+	if f.access != nil {
+		name, body := f.guardedPath(rawPath, executor.FileWrite)
+		if body != nil {
+			return body
+		}
+		dir, err := executor.OpenMutationDir(f.access.Root, name, true, perm)
+		if err != nil {
+			return mapFSError(err)
+		}
+		return fileOperationError(dir.Close())
 	}
-	return nil
+	resolved, body := f.resolvePath(rawPath)
+	if body != nil {
+		return body
+	}
+	return fileOperationError(os.MkdirAll(resolved, perm))
 }
 
 func (f *fsService) remove(rawPath string, recursive bool) *rpcErrorBody {
@@ -448,6 +531,21 @@ func (f *fsService) remove(rawPath string, recursive bool) *rpcErrorBody {
 			Message: "path is required",
 		}
 	}
+	if f.access != nil {
+		dir, name, body := f.mutationDir(rawPath, executor.FileDelete, false)
+		if body != nil {
+			return body
+		}
+		defer dir.Close()
+		if recursive {
+			if _, err := dir.Lstat(name); err != nil {
+				return mapFSError(err)
+			}
+			return fileOperationError(dir.RemoveAll(name))
+		}
+		return fileOperationError(dir.Remove(name))
+	}
+
 	resolved, errBody := f.resolvePath(rawPath)
 	if errBody != nil {
 		return errBody
@@ -480,6 +578,22 @@ func (f *fsService) rename(oldRaw, newRaw string, createParents bool) *rpcErrorB
 			Message: "oldPath and newPath are required",
 		}
 	}
+	if f.access != nil {
+		oldDir, oldName, body := f.mutationDir(oldRaw, executor.FileDelete, false)
+		if body != nil {
+			return body
+		}
+		defer oldDir.Close()
+		newDir, newName, body := f.mutationDir(newRaw, executor.FileDelete, createParents)
+		if body != nil {
+			return body
+		}
+		defer newDir.Close()
+		if f.access.Rename == nil {
+			return &rpcErrorBody{Code: ErrCodePermission, Message: "guarded rename is disabled"}
+		}
+		return fileOperationError(f.access.Rename(oldDir, oldName, newDir, newName))
+	}
 	oldResolved, errBody := f.resolvePath(oldRaw)
 	if errBody != nil {
 		return errBody
@@ -508,6 +622,13 @@ func (f *fsService) rename(oldRaw, newRaw string, createParents bool) *rpcErrorB
 		return mapFSError(err)
 	}
 	return nil
+}
+
+func fileOperationError(err error) *rpcErrorBody {
+	if err == nil {
+		return nil
+	}
+	return mapFSError(err)
 }
 
 func mapFSError(err error) *rpcErrorBody {

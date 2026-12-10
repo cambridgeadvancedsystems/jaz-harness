@@ -22,6 +22,8 @@ type fileChange struct {
 	mode        fs.FileMode
 	backup      string
 	replacement string
+	dir         *os.Root
+	base        string
 }
 
 func (w *WorkspaceFS) changeFiles(ctx context.Context, root *os.Root, p WorkspaceRequest) (WorkspaceResult, error) {
@@ -76,6 +78,18 @@ func (w *WorkspaceFS) changeFiles(ctx context.Context, root *os.Root, p Workspac
 				}
 			}
 			diffs = append(diffs, diff)
+		}
+	}
+	if w.access != nil {
+		for _, c := range changes {
+			mode := FileWrite
+			if c.after == nil {
+				mode = FileDelete
+			}
+			name := path.Join(p.Scope, c.name)
+			if _, err := w.access.Resolve(filepath.FromSlash(name), mode); err != nil {
+				return WorkspaceResult{}, err
+			}
 		}
 	}
 	if err := commitWorkspaceChanges(ctx, root, changes); err != nil {
@@ -244,15 +258,24 @@ func commitWorkspaceChanges(ctx context.Context, root *os.Root, changes []fileCh
 	var created []string
 	defer func() {
 		for _, c := range changes {
+			if c.dir == nil {
+				continue
+			}
 			for _, temp := range []string{c.backup, c.replacement} {
 				if temp != "" {
-					_ = root.Remove(temp)
+					_ = c.dir.Remove(temp)
 				}
 			}
+			_ = c.dir.Close()
 		}
 		if err != nil {
 			for i := len(created) - 1; i >= 0; i-- {
-				_ = root.Remove(created[i])
+				name := created[i]
+				dir, openErr := OpenMutationDir(root, filepath.Dir(name), false, 0)
+				if openErr == nil {
+					_ = dir.Remove(filepath.Base(name))
+					_ = dir.Close()
+				}
 			}
 		}
 	}()
@@ -261,17 +284,20 @@ func commitWorkspaceChanges(ctx context.Context, root *os.Root, changes []fileCh
 			return err
 		}
 		c := &changes[i]
-		if err := makeParents(root, path.Dir(c.name), &created); err != nil {
+		name := filepath.FromSlash(c.name)
+		c.base = filepath.Base(name)
+		c.dir, err = openMutationDir(root, filepath.Dir(name), true, 0o755, &created)
+		if err != nil {
 			return err
 		}
 		if c.before != nil {
-			c.backup, err = stageFile(root, c.name, c.before, c.mode)
+			c.backup, err = stageFile(c.dir, c.base, c.before, c.mode)
 			if err != nil {
 				return err
 			}
 		}
 		if c.after != nil {
-			c.replacement, err = stageFile(root, c.name, c.after, c.mode)
+			c.replacement, err = stageFile(c.dir, c.base, c.after, c.mode)
 			if err != nil {
 				return err
 			}
@@ -282,18 +308,18 @@ func commitWorkspaceChanges(ctx context.Context, root *os.Root, changes []fileCh
 	}
 	// Once writes begin, finish or roll back even if the caller disconnects.
 	for i, c := range changes {
-		err := expectFile(root, c.name, c.before, c.mode)
+		err := expectFile(c.dir, c.base, c.before, c.mode)
 		if err == nil {
-			err = c.commit(root)
+			err = c.commit()
 		}
 		if err != nil {
 			failure := fmt.Errorf("apply change to %q: %w", c.name, err)
 			for j := i - 1; j >= 0; j-- {
 				prior := changes[j]
-				if err := prior.restore(root); err != nil {
+				if err := prior.restore(); err != nil {
 					// Keep recoverable original data if restoring its path failed.
 					changes[j].backup = ""
-					failure = errors.Join(failure, fmt.Errorf("restore %q (backup %q): %w", prior.name, prior.backup, err))
+					failure = errors.Join(failure, fmt.Errorf("restore %q (backup %q): %w", prior.name, path.Join(path.Dir(prior.name), prior.backup), err))
 				}
 			}
 			return failure
@@ -302,29 +328,13 @@ func commitWorkspaceChanges(ctx context.Context, root *os.Root, changes []fileCh
 	return nil
 }
 
-func makeParents(root *os.Root, dir string, created *[]string) error {
-	if dir == "." {
-		return nil
-	}
-	if err := makeParents(root, path.Dir(dir), created); err != nil {
+func WriteWorkspaceFile(root *os.Root, name string, data []byte, mode fs.FileMode) error {
+	temp, err := stageFile(root, name, data, mode)
+	if err != nil {
 		return err
 	}
-	name := filepath.FromSlash(dir)
-	info, err := root.Lstat(name)
-	if err == nil {
-		if !info.IsDir() {
-			return fmt.Errorf("%q is not a regular directory", dir)
-		}
-		return nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if err := root.Mkdir(name, 0o755); err != nil {
-		return err
-	}
-	*created = append(*created, name)
-	return nil
+	defer root.Remove(temp)
+	return root.Rename(temp, name)
 }
 
 func stageFile(root *os.Root, name string, data []byte, mode fs.FileMode) (string, error) {
@@ -342,22 +352,20 @@ func stageFile(root *os.Root, name string, data []byte, mode fs.FileMode) (strin
 	return temp, nil
 }
 
-func (c fileChange) commit(root *os.Root) error {
-	name := filepath.FromSlash(c.name)
+func (c fileChange) commit() error {
 	switch {
 	case c.after == nil:
-		return root.Remove(name)
+		return c.dir.Remove(c.base)
 	case c.before == nil:
-		return root.Link(c.replacement, name)
+		return c.dir.Link(c.replacement, c.base)
 	default:
-		return root.Rename(c.replacement, name)
+		return c.dir.Rename(c.replacement, c.base)
 	}
 }
 
-func (c fileChange) restore(root *os.Root) error {
-	name := filepath.FromSlash(c.name)
+func (c fileChange) restore() error {
 	if c.before == nil {
-		return root.Remove(name)
+		return c.dir.Remove(c.base)
 	}
-	return root.Rename(c.backup, name)
+	return c.dir.Rename(c.backup, c.base)
 }

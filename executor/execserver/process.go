@@ -261,6 +261,8 @@ func (w procStreamWriter) Write(p []byte) (int, error) {
 const DefaultMaxExecTimeout = 30 * time.Minute
 
 type processManager struct {
+	prepareCommand func(*exec.Cmd, map[string]string) error
+	waitCommand    func(*exec.Cmd) error
 	fs             *fsService
 	maxOutputBytes int
 	maxProcesses   int
@@ -273,7 +275,9 @@ type processManager struct {
 	closed bool
 }
 
-func newProcessManager(fsSvc *fsService, maxOutputBytes, maxProcesses int, maxExecTimeout, killGrace time.Duration) *processManager {
+func newProcessManager(fsSvc *fsService, cfg Config) *processManager {
+	maxOutputBytes, maxProcesses := cfg.MaxOutputBytes, cfg.MaxProcesses
+	maxExecTimeout, killGrace := cfg.MaxExecTimeout, cfg.KillGracePeriod
 	if maxOutputBytes <= 0 {
 		maxOutputBytes = DefaultMaxOutputBytes
 	}
@@ -286,8 +290,14 @@ func newProcessManager(fsSvc *fsService, maxOutputBytes, maxProcesses int, maxEx
 	if killGrace <= 0 {
 		killGrace = DefaultKillGracePeriod
 	}
+	wait := cfg.WaitCommand
+	if wait == nil {
+		wait = (*exec.Cmd).Wait
+	}
 	return &processManager{
 		fs:             fsSvc,
+		waitCommand:    wait,
+		prepareCommand: cfg.PrepareCommand,
 		maxOutputBytes: maxOutputBytes,
 		maxProcesses:   maxProcesses,
 		maxExecTimeout: maxExecTimeout,
@@ -332,7 +342,11 @@ func (m *processManager) buildCommand(command string, args []string, shell bool,
 	cmd.Dir = resolvedCwd
 	cmd.WaitDelay = 500 * time.Millisecond
 	configureProcessGroup(cmd)
-	cmd.Env = childEnv(cmd, env)
+	if m.prepareCommand == nil {
+		cmd.Env = childEnv(cmd, env)
+	} else if err := m.prepareCommand(cmd, env); err != nil {
+		return nil, mapFSError(err)
+	}
 	return cmd, nil
 }
 
@@ -362,11 +376,11 @@ func serverInternalEnv(name string) bool {
 	return strings.HasPrefix(name, "JAZ_EXEC_") || strings.HasPrefix(name, "JAZ_STAGE_")
 }
 
-func (m *processManager) registerAndStart(proc *managedProcess) *rpcErrorBody {
+func (m *processManager) registerAndStart(ctx context.Context, proc *managedProcess) *rpcErrorBody {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.closed {
+	if m.closed || ctx.Err() != nil {
 		return &rpcErrorBody{
 			Code:    ErrCodeInternal,
 			Message: "server is shutting down",
@@ -471,7 +485,7 @@ func (m *processManager) execSync(ctx context.Context, sessionID string, params 
 		waitDoneCh: make(chan struct{}),
 		killGrace:  m.killGrace,
 	}
-	if errBody := m.registerAndStart(proc); errBody != nil {
+	if errBody := m.registerAndStart(ctx, proc); errBody != nil {
 		return processExecResult{}, errBody
 	}
 
@@ -489,7 +503,7 @@ func (m *processManager) execSync(ctx context.Context, sessionID string, params 
 		}
 	}()
 
-	waitErr := cmd.Wait()
+	waitErr := m.waitCommand(cmd)
 	close(proc.waitDoneCh)
 	<-watchDone
 
@@ -514,7 +528,7 @@ func (m *processManager) execSync(ctx context.Context, sessionID string, params 
 	}, nil
 }
 
-func (m *processManager) start(sessionID string, params processStartParams, emit notifyFunc) (string, *rpcErrorBody) {
+func (m *processManager) start(ctx context.Context, sessionID string, params processStartParams, emit notifyFunc) (string, *rpcErrorBody) {
 	cmd, errBody := m.buildCommand(params.Command, params.Args, params.Shell, params.Cwd, params.Env)
 	if errBody != nil {
 		return "", errBody
@@ -553,7 +567,7 @@ func (m *processManager) start(sessionID string, params processStartParams, emit
 	cmd.Stdout = procStreamWriter{proc: proc, stream: "stdout"}
 	cmd.Stderr = procStreamWriter{proc: proc, stream: "stderr"}
 
-	if errBody := m.registerAndStart(proc); errBody != nil {
+	if errBody := m.registerAndStart(ctx, proc); errBody != nil {
 		if stdinPipe != nil {
 			_ = stdinPipe.Close()
 		}
@@ -565,7 +579,7 @@ func (m *processManager) start(sessionID string, params processStartParams, emit
 }
 
 func (m *processManager) waitManaged(proc *managedProcess) {
-	waitErr := proc.cmd.Wait()
+	waitErr := m.waitCommand(proc.cmd)
 	close(proc.waitDoneCh)
 
 	exitCode, failure := extractExitCode(waitErr)

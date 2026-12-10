@@ -42,7 +42,7 @@ func (w *boundedWalkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func readBoundedDir(root *os.Root, name string, limit int) ([]fs.DirEntry, error) {
-	dir, err := root.Open(filepath.FromSlash(name))
+	dir, err := OpenWorkspaceFile(root, filepath.FromSlash(name))
 	if err != nil {
 		return nil, err
 	}

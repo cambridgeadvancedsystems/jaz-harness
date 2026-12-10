@@ -67,11 +67,18 @@ type WorkspaceFS struct {
 	dir           string
 	maxReadBytes  int
 	maxWriteBytes int
+	access        *WorkspaceAccess
 	mutations     chan struct{}
 }
 
 func NewWorkspaceFS(dir string, maxReadBytes, maxWriteBytes int) *WorkspaceFS {
 	return &WorkspaceFS{dir: dir, maxReadBytes: maxReadBytes, maxWriteBytes: maxWriteBytes, mutations: make(chan struct{}, 1)}
+}
+
+func NewRootedWorkspaceFS(access *WorkspaceAccess, maxReadBytes, maxWriteBytes int) *WorkspaceFS {
+	w := NewWorkspaceFS(access.Root.Name(), maxReadBytes, maxWriteBytes)
+	w.access = access
+	return w
 }
 
 // LockMutation serializes file changes against edits on the same executor.
@@ -145,7 +152,12 @@ func (w *WorkspaceFS) RunWorkspace(ctx context.Context, p WorkspaceRequest) (Wor
 	if err != nil {
 		return WorkspaceResult{}, err
 	}
-	root, err := os.OpenRoot(w.dir)
+	var root *os.Root
+	if w.access == nil {
+		root, err = os.OpenRoot(w.dir)
+	} else {
+		root, err = w.access.Root.OpenRoot(".")
+	}
 	if err != nil {
 		return WorkspaceResult{}, err
 	}
@@ -249,11 +261,18 @@ func readWorkspaceText(root *os.Root, name string, limit int) ([]byte, fs.FileMo
 	if !info.Mode().IsRegular() || info.Size() > int64(limit) {
 		return nil, 0, fmt.Errorf("%q must be a regular file of at most %d bytes", name, limit)
 	}
-	file, err := root.Open(filepath.FromSlash(name))
+	file, err := OpenWorkspaceFile(root, filepath.FromSlash(name))
 	if err != nil {
 		return nil, 0, err
 	}
 	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, 0, fmt.Errorf("%q changed while opening", name)
+	}
 	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	if len(data) > limit {
 		return nil, 0, fmt.Errorf("%q exceeds the %d-byte read limit", name, limit)
