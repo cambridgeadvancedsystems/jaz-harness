@@ -79,15 +79,7 @@ func (e *Engine) turnInput(req TurnRequest) schema.Message {
 			context = append(context, section.Text)
 		}
 	}
-	input := schema.Message{
-		Role:        schema.RoleUser,
-		Blocks:      buildUserBlocks(req.Prompt, req.Images),
-		TurnContext: strings.Join(context, "\n\n"),
-	}
-	if len(input.Blocks) == 0 {
-		input.Role = schema.RoleDeveloper
-	}
-	return input
+	return schema.TurnInput(req.Prompt, req.Images, strings.Join(context, "\n\n"))
 }
 
 func (e *Engine) resolveHostedTools(providerName string, req TurnRequest) []schema.HostedTool {
@@ -176,22 +168,4 @@ func (e *Engine) buildProviderCompaction(providerName string, spec schema.ModelS
 	default:
 		return nil
 	}
-}
-
-func buildUserBlocks(prompt string, images []schema.ImageSource) []schema.ContentBlock {
-	userBlocks := make([]schema.ContentBlock, 0, 1+len(images))
-	if strings.TrimSpace(prompt) != "" {
-		userBlocks = append(userBlocks, schema.ContentBlock{
-			Type: schema.BlockText,
-			Text: prompt,
-		})
-	}
-	for _, img := range images {
-		cp := img
-		userBlocks = append(userBlocks, schema.ContentBlock{
-			Type:  schema.BlockImage,
-			Image: &cp,
-		})
-	}
-	return userBlocks
 }

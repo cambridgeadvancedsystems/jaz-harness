@@ -107,11 +107,12 @@ func (j *turnJournal) append(ctx context.Context, msg schema.Message) error {
 	return nil
 }
 
-func (j *turnJournal) appendUser(ctx context.Context, blocks []schema.ContentBlock) error {
-	if len(blocks) == 0 {
+func (j *turnJournal) appendUser(ctx context.Context, text string) error {
+	input := schema.TurnInput(text, nil, "")
+	if len(input.Blocks) == 0 {
 		return nil
 	}
-	return j.append(ctx, schema.Message{Role: schema.RoleUser, Blocks: blocks})
+	return j.append(ctx, input)
 }
 
 // Recovery closes only a pending batch in the visible, uncompacted history.

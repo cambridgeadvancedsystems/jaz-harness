@@ -394,7 +394,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				return finishErr(err)
 			}
 			steers := active.drainSteers()
-			if err := journal.appendUser(runCtx, buildUserBlocks(strings.Join(steers, "\n"), nil)); err != nil {
+			if err := journal.appendUser(runCtx, strings.Join(steers, "\n")); err != nil {
 				return finishErr(err)
 			}
 		}
@@ -431,7 +431,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		if needsUserTail(p.WireFormat(), visible) {
-			if err := journal.appendUser(runCtx, buildUserBlocks("Please continue.", nil)); err != nil {
+			if err := journal.appendUser(runCtx, "Please continue."); err != nil {
 				return finishErr(err)
 			}
 			visible = journal.visible()
@@ -564,7 +564,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			if !serverCompacted {
 				return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
 			}
-			if err := journal.appendUser(runCtx, buildUserBlocks("Continue.", nil)); err != nil {
+			if err := journal.appendUser(runCtx, "Continue."); err != nil {
 				return finishErr(err)
 			}
 			heartbeat("compaction_resume")

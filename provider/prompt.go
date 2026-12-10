@@ -113,8 +113,15 @@ func (r Request) SystemInstructions() []string {
 	if strings.TrimSpace(r.SystemPrompt) != "" {
 		instructions = append(instructions, r.SystemPrompt)
 	}
+	var activeEpoch int64
+	for _, message := range slices.Backward(r.Messages) {
+		if message.TurnEpoch != 0 {
+			activeEpoch = message.TurnEpoch
+			break
+		}
+	}
 	for _, message := range r.Messages {
-		if message.TurnContext != "" {
+		if message.TurnEpoch == activeEpoch && message.TurnContext != "" {
 			instructions = append(instructions, message.TurnContext)
 		}
 	}

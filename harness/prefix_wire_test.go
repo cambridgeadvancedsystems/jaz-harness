@@ -143,8 +143,13 @@ func TestStaticPrefixWireInvariance(t *testing.T) {
 						t.Fatalf("context escaped into a message: %s", raw)
 					}
 				}
-			} else if bytes.Contains(after[tt.history], []byte("private memory")) {
-				t.Fatalf("system context escaped into history: %s", after[tt.history])
+			} else {
+				if bytes.Contains(after[tt.history], []byte("private memory")) {
+					t.Fatalf("system context escaped into history: %s", after[tt.history])
+				}
+				if bytes.Contains(contextWire, []byte("old private memory")) {
+					t.Fatalf("old turn context was promoted into current system instructions: %s", contextWire)
+				}
 			}
 			if !bytes.Contains(contextWire, []byte("new private memory")) || !bytes.Contains(contextWire, []byte("new-skill")) ||
 				!bytes.Contains(contextWire, []byte("clock 00:00:00")) || !bytes.Contains(after[tt.history], []byte("aW1hZ2U=")) ||
