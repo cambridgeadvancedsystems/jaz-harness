@@ -66,21 +66,28 @@ func threadPolicy(policy provider.StablePolicy, instructions, authorizationScope
 	return policy
 }
 
-func (e *Engine) turnInput(req TurnRequest) []schema.ContentBlock {
-	var blocks []schema.ContentBlock
-	appendText := func(text string) {
-		if strings.TrimSpace(text) != "" {
-			blocks = append(blocks, schema.ContentBlock{Type: schema.BlockText, Text: text})
-		}
-	}
+func (e *Engine) turnInput(req TurnRequest) schema.Message {
+	var context []string
 	// Legacy unscoped callers still snapshot the dynamic skill list.
 	if req.Resume == nil && req.AuthorizationScope == "" {
-		appendText(e.skills.RenderPromptIndex())
+		if index := e.skills.RenderPromptIndex(); index != "" {
+			context = append(context, index)
+		}
 	}
 	for _, section := range req.Context {
-		appendText(section.Text)
+		if section.Text != "" {
+			context = append(context, section.Text)
+		}
 	}
-	return append(blocks, buildUserBlocks(req.Prompt, req.Images)...)
+	input := schema.Message{
+		Role:        schema.RoleUser,
+		Blocks:      buildUserBlocks(req.Prompt, req.Images),
+		TurnContext: strings.Join(context, "\n\n"),
+	}
+	if len(input.Blocks) == 0 {
+		input.Role = schema.RoleDeveloper
+	}
+	return input
 }
 
 func (e *Engine) resolveHostedTools(providerName string, req TurnRequest) []schema.HostedTool {

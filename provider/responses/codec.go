@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"strings"
 
@@ -19,6 +20,7 @@ type Dialect struct {
 	AllowImageGenerationTool bool
 	AllowXSearchTool         bool
 	AllowOriginalDetail      bool
+	TurnContextRole          schema.Role
 	IsHostedCall             func(callID, name string) bool
 }
 
@@ -95,6 +97,13 @@ func BuildInputItems(msgs []schema.Message, wireFormat string) []any {
 func BuildInputItemsWithDialect(msgs []schema.Message, d Dialect) []any {
 	out := make([]any, 0, len(msgs)*2)
 	for _, m := range msgs {
+		if m.TurnContext != "" {
+			out = append(out, map[string]any{
+				"type":    "message",
+				"role":    cmp.Or(d.TurnContextRole, schema.RoleDeveloper),
+				"content": []map[string]any{{"type": "input_text", "text": m.TurnContext}},
+			})
+		}
 		if m.Native != nil && m.Native.WireFormat == d.WireFormat && len(m.Native.RawItems) > 0 {
 			for _, raw := range m.Native.RawItems {
 				out = append(out, raw)

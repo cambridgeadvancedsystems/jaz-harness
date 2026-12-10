@@ -69,6 +69,7 @@ func (c *Client) dialect() responses.Dialect {
 		AllowImageGenerationTool: false,
 		AllowXSearchTool:         true,
 		AllowOriginalDetail:      false,
+		TurnContextRole:          schema.RoleSystem,
 		IsHostedCall:             isGrokHostedCall,
 	}
 }

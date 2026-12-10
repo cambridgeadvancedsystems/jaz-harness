@@ -162,6 +162,7 @@ type Message struct {
 	TurnEpoch         int64           `json:"turn_epoch,omitempty"`
 	Role              Role            `json:"role"`
 	Blocks            []ContentBlock  `json:"blocks"`
+	TurnContext       string          `json:"turn_context,omitempty"`
 	Native            *NativeEnvelope `json:"native,omitempty"`
 	Usage             *Usage          `json:"usage,omitempty"`
 	CreatedAt         time.Time       `json:"created_at"`

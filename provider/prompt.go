@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
@@ -105,4 +106,17 @@ func (r Request) ResolvePrefix() Request {
 	r.NativeToolSearch = tools.NativeSearch
 	r.ToolChoice = tools.Choice
 	return r
+}
+
+func (r Request) SystemInstructions() []string {
+	var instructions []string
+	if strings.TrimSpace(r.SystemPrompt) != "" {
+		instructions = append(instructions, r.SystemPrompt)
+	}
+	for _, message := range r.Messages {
+		if message.TurnContext != "" {
+			instructions = append(instructions, message.TurnContext)
+		}
+	}
+	return instructions
 }

@@ -106,6 +106,7 @@ func EstimateTokens(systemPrompt string, msgs []schema.Message) int64 {
 	chars := len(systemPrompt)
 	imageTokens := int64(0)
 	for _, m := range msgs {
+		chars += len(m.TurnContext)
 		for _, b := range m.Blocks {
 			chars += len(b.Text) + len(b.Thinking) + len(b.Output) + len(b.Arguments) + len(b.Name)
 			if b.Type == schema.BlockImage && b.Image != nil {

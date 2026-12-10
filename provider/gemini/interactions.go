@@ -225,8 +225,8 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 		"store":  false,
 		"stream": true,
 	}
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		payload["system_instruction"] = req.SystemPrompt
+	if instructions := req.SystemInstructions(); len(instructions) > 0 {
+		payload["system_instruction"] = strings.Join(instructions, "\n\n")
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools

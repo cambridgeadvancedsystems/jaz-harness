@@ -32,14 +32,15 @@ const interactionsDone = `{"event_type":"interaction.completed","interaction":{"
 
 func TestStaticPrefixWireInvariance(t *testing.T) {
 	for _, tt := range []struct {
-		name, policy, history string
-		replies               []string
+		name, policy, history, contextRole string
+		replies                            []string
 	}{
-		{"openai", "instructions", "input", []string{responseDone}},
-		{"codex_oauth", "instructions", "input", []string{responseDone}},
-		{"anthropic", "system", "messages", []string{claudeStart, claudeText, claudeEnd}},
-		{"vertex", "systemInstruction", "contents", []string{geminiDone}},
-		{"vertex_interactions", "system_instruction", "input", []string{interactionsDone}},
+		{"openai", "instructions", "input", "developer", []string{responseDone}},
+		{"codex_oauth", "instructions", "input", "developer", []string{responseDone}},
+		{"grok", "instructions", "input", "system", []string{responseDone}},
+		{"anthropic", "system", "messages", "", []string{claudeStart, claudeText, claudeEnd}},
+		{"vertex", "systemInstruction", "contents", "", []string{geminiDone}},
+		{"vertex_interactions", "system_instruction", "input", "", []string{interactionsDone}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			requests := make(chan map[string]json.RawMessage, 4)
@@ -110,7 +111,7 @@ func TestStaticPrefixWireInvariance(t *testing.T) {
 			if !bytes.Contains(after[tt.policy], []byte("static thread policy")) || bytes.Contains(after[tt.history], []byte("static thread policy")) {
 				t.Fatal("thread system prompt escaped the system prefix")
 			}
-			for _, field := range []string{tt.policy, "tools", "toolConfig", "tool_choice", "parallel_tool_calls"} {
+			for _, field := range []string{"tools", "toolConfig", "tool_choice", "parallel_tool_calls"} {
 				if !bytes.Equal(before[field], after[field]) {
 					t.Fatalf("%s mutated\nbefore %s\nafter  %s", field, before[field], after[field])
 				}
@@ -121,13 +122,34 @@ func TestStaticPrefixWireInvariance(t *testing.T) {
 				t.Fatalf("replay changed previously sent items\nbefore %s\nafter  %s", beforeItems, afterItems)
 			}
 			prefixBefore, prefixAfter := first.Requests[0].Prefix, second.Requests[0].Prefix
-			if prefixBefore.Policy != prefixAfter.Policy || prefixBefore.Manifest != prefixAfter.Manifest ||
+			if prefixBefore.Manifest != prefixAfter.Manifest ||
 				!slices.Equal(prefixBefore.History, prefixAfter.History[:len(prefixBefore.History)]) {
 				t.Fatalf("serializer digests did not match captured prefixes: %+v / %+v", prefixBefore, prefixAfter)
 			}
-			if !bytes.Contains(after[tt.history], []byte("new private memory")) || !bytes.Contains(after[tt.history], []byte("new-skill")) ||
-				!bytes.Contains(after[tt.history], []byte("clock 00:00:00")) || !bytes.Contains(after[tt.history], []byte("aW1hZ2U=")) {
-				t.Fatalf("wire history lost authorized context or media: %s", after[tt.history])
+			contextWire := after[tt.policy]
+			if tt.contextRole != "" {
+				if !bytes.Equal(before[tt.policy], after[tt.policy]) || prefixBefore.Policy != prefixAfter.Policy {
+					t.Fatal("inline turn context mutated stable policy")
+				}
+				contextWire = nil
+				for _, raw := range afterItems {
+					var item struct{ Role string }
+					if err := json.Unmarshal(raw, &item); err != nil {
+						t.Fatal(err)
+					}
+					if item.Role == tt.contextRole {
+						contextWire = append(contextWire, raw...)
+					} else if bytes.Contains(raw, []byte("private memory")) {
+						t.Fatalf("context escaped into a message: %s", raw)
+					}
+				}
+			} else if bytes.Contains(after[tt.history], []byte("private memory")) {
+				t.Fatalf("system context escaped into history: %s", after[tt.history])
+			}
+			if !bytes.Contains(contextWire, []byte("new private memory")) || !bytes.Contains(contextWire, []byte("new-skill")) ||
+				!bytes.Contains(contextWire, []byte("clock 00:00:00")) || !bytes.Contains(after[tt.history], []byte("aW1hZ2U=")) ||
+				!bytes.Contains(after[tt.history], []byte("second private prompt")) {
+				t.Fatalf("wire lost authorized context, media, or user input: %s / %s", contextWire, after[tt.history])
 			}
 			diagnostics, err := json.Marshal(second.Requests)
 			if err != nil {

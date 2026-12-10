@@ -206,15 +206,15 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		out["anthropic_version"] = c.cfg.APIVersion
 	}
 
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		sysBlock := map[string]any{
-			"type": "text",
-			"text": req.SystemPrompt,
+	if instructions := req.SystemInstructions(); len(instructions) > 0 {
+		blocks := make([]map[string]any, len(instructions))
+		for i, text := range instructions {
+			blocks[i] = map[string]any{"type": "text", "text": text}
 		}
-		if enableCache {
-			sysBlock["cache_control"] = map[string]any{"type": "ephemeral"}
+		if enableCache && strings.TrimSpace(req.SystemPrompt) != "" {
+			blocks[0]["cache_control"] = map[string]any{"type": "ephemeral"}
 		}
-		out["system"] = []map[string]any{sysBlock}
+		out["system"] = blocks
 	}
 	if len(tools) > 0 {
 		out["tools"] = tools

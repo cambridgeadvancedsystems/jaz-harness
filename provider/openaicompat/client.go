@@ -424,6 +424,9 @@ func buildChatMessages(systemPrompt string, msgs []schema.Message) []map[string]
 		out = append(out, map[string]any{"role": "system", "content": systemPrompt})
 	}
 	for _, m := range msgs {
+		if m.TurnContext != "" {
+			out = append(out, map[string]any{"role": "system", "content": m.TurnContext})
+		}
 		var (
 			textParts   []string
 			imageParts  []map[string]any

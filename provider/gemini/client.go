@@ -130,10 +130,12 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 	payload := map[string]any{
 		"contents": contents,
 	}
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		payload["systemInstruction"] = map[string]any{
-			"parts": []map[string]any{{"text": req.SystemPrompt}},
+	if instructions := req.SystemInstructions(); len(instructions) > 0 {
+		parts := make([]map[string]any, len(instructions))
+		for i, text := range instructions {
+			parts[i] = map[string]any{"text": text}
 		}
+		payload["systemInstruction"] = map[string]any{"parts": parts}
 	}
 	// Explicit cachedContent is supported on Gemini 2.5/3 regional only;
 	// Gemini 4 uses implicit/durable prefix caching and rejects explicit handles.
