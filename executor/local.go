@@ -12,8 +12,7 @@ import (
 	"time"
 )
 
-// LocalExecutor runs commands and rooted file operations on a local directory
-// (used for standalone CLI mode, local development, and deterministic tests).
+// LocalExecutor runs commands and rooted file operations on a local directory.
 type LocalExecutor struct {
 	workspace *WorkspaceFS
 }

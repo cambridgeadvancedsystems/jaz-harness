@@ -32,13 +32,12 @@ type ExecOutputChunk struct {
 
 // ExecReadResult holds retained output and the current process state.
 type ExecReadResult struct {
-	Chunks        []ExecOutputChunk
-	NextSeq       uint64
-	Exited        bool
-	ExitCode      *int
-	Closed        bool
-	Failure       string
-	SandboxDenied bool
+	Chunks   []ExecOutputChunk
+	NextSeq  uint64
+	Exited   bool
+	ExitCode *int
+	Closed   bool
+	Failure  string
 }
 
 type FileEntry struct {

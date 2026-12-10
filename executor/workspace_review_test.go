@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+func TestRelativeWorkspacePathForWindowsExecutor(t *testing.T) {
+	const root = `C:\work\project`
+	got, err := RelativeWorkspacePath(root, `C:\work\project\src\main.go`)
+	if err != nil || got != "src/main.go" {
+		t.Fatalf("workspace-relative path = %q, %v", got, err)
+	}
+	if got, err := RelativeWorkspacePath(root, `C:\work\project-other\main.go`); err == nil {
+		t.Fatalf("accepted a sibling workspace path: %q", got)
+	}
+}
+
 func TestQueuedWorkspaceMutationHonorsCancellation(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "source.txt")
