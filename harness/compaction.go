@@ -48,7 +48,7 @@ func (e *Engine) CompactThreadMeasured(ctx context.Context, threadID, authorizat
 	cp, did, err := meter.compact(ctx, p, provider.CompactRequest{
 		Model: th.Model, Policy: policy, Messages: active, CacheKey: threadID,
 		AuthorizationScope: authorizationScope,
-	}, tokensBefore)
+	}, tokensBefore, journal.compactedThrough())
 	if err != nil || !did {
 		return cp, did, meter.requests, err
 	}
@@ -63,11 +63,11 @@ func (e *Engine) CompactThreadMeasured(ctx context.Context, threadID, authorizat
 	return saved, true, meter.requests, nil
 }
 
-func (m *turnMeter) compact(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore int64) (schema.CompactionCheckpoint, bool, error) {
+func (m *turnMeter) compact(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore, coveredThrough int64) (schema.CompactionCheckpoint, bool, error) {
 	req.Diagnostics = m.diagnostics
 	req.Diagnostics.Kind = "remote_compaction"
 	req.Diagnostics.Sequence++
-	return m.engine.compactor.CompactRequest(ctx, p, req, tokensBefore, func(requests []provider.RequestUsage, usage schema.Usage) {
+	return m.engine.compactor.CompactAfter(ctx, p, req, tokensBefore, coveredThrough, func(requests []provider.RequestUsage, usage schema.Usage) {
 		m.diagnostics.Sequence++
 		m.record(ctx, requests, usage)
 	})

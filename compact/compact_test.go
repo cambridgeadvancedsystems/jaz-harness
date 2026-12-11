@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -47,6 +48,40 @@ func TestSafeSplitNeverBreaksToolPairs(t *testing.T) {
 	idx := eng.SafeSplitIndex(msgs)
 	if idx != 1 {
 		t.Fatalf("SafeSplitIndex = %d, want 1 (must not split tool pair)", idx)
+	}
+}
+
+func TestCheckpointPreservesExactInstructionsAcrossSteers(t *testing.T) {
+	opening := schema.TurnInput("original request", nil, "opening instructions")
+	opening.Seq, opening.TurnEpoch = 2, 2
+	steer := schema.TurnInput("updated request", nil, "steering context")
+	steer.Seq, steer.TurnEpoch = 3, 2
+	journal := []schema.Message{
+		{Seq: 1, TurnEpoch: 1, Role: schema.RoleDeveloper, TurnContext: "previous turn instructions"},
+		opening,
+		steer,
+	}
+	for _, boundary := range []int64{2, 3} {
+		checkpoint := schema.CompactionCheckpoint{ReplacesUpToSeq: boundary, SummaryText: "checkpoint"}
+		visible := ApplyCheckpoint(&checkpoint, journal, "gemini_generate_content")
+		instructions := (provider.Request{Messages: visible}).SystemInstructions()
+		if !slices.Equal(instructions, []string{"opening instructions", "steering context"}) {
+			t.Fatalf("boundary %d lost or promoted instructions: %q", boundary, instructions)
+		}
+	}
+}
+
+func TestCompactAfterRequiresNewDurableHistory(t *testing.T) {
+	engine := NewEngine(Config{TailMessages: 1})
+	p := &fakeProvider{}
+	_, did, err := engine.CompactAfter(t.Context(), p, provider.CompactRequest{
+		Messages: []schema.Message{
+			{Seq: 5, Role: schema.RoleDeveloper, TurnContext: "already covered"},
+			{Seq: 6, Role: schema.RoleUser},
+		},
+	}, 100, 5, nil)
+	if err != nil || did || len(p.calls) != 0 {
+		t.Fatalf("recompacted the covered sequence: did=%t err=%v calls=%d", did, err, len(p.calls))
 	}
 }
 

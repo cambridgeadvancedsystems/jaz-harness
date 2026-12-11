@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -134,10 +135,9 @@ func (e *Engine) SafeSplitIndex(msgs []schema.Message) int {
 		return 0
 	}
 	idx := len(msgs) - e.cfg.TailMessages
-	for idx > 0 && isToolResultMessage(msgs[idx]) {
-		idx--
-	}
-	if idx > 0 && hasToolCalls(msgs[idx-1]) {
+	// A checkpoint and its retained instructions share one sequence. Check
+	// tool pairing again whenever moving the candidate boundary backward.
+	for idx > 0 && (msgs[idx].Seq == msgs[idx-1].Seq || isToolResultMessage(msgs[idx]) || hasToolCalls(msgs[idx-1])) {
 		idx--
 	}
 	return idx
@@ -195,6 +195,12 @@ func (e *Engine) Compact(
 // CompactRequest reports every measured remote or summary attempt, including
 // unsuccessful attempts before fallback or a declined checkpoint.
 func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore int64, observe func([]provider.RequestUsage, schema.Usage)) (schema.CompactionCheckpoint, bool, error) {
+	return e.CompactAfter(ctx, p, req, tokensBefore, 0, observe)
+}
+
+// CompactAfter advances the durable checkpoint beyond the journal's existing
+// boundary. A transcript projection alone has no durable message sequence.
+func (e *Engine) CompactAfter(ctx context.Context, p provider.Provider, req provider.CompactRequest, tokensBefore, coveredThrough int64, observe func([]provider.RequestUsage, schema.Usage)) (schema.CompactionCheckpoint, bool, error) {
 	threadID, model, msgs := req.CacheKey, req.Model, req.Messages
 	systemPrompt := req.SystemPrompt
 	if req.Policy.Revision != "" {
@@ -209,6 +215,10 @@ func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req pr
 	}
 	prefix := msgs[:splitIdx]
 	replacesUpTo := prefix[len(prefix)-1].Seq
+	if replacesUpTo <= coveredThrough {
+		return schema.CompactionCheckpoint{}, false, nil
+	}
+	tailTokens := EstimateTokens(systemPrompt, checkpointTail(msgs, splitIdx, replacesUpTo))
 	modelSpec := schema.LookupModel(p.ID(), model)
 
 	req.Messages = prefix
@@ -243,7 +253,7 @@ func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req pr
 				OpaqueItems:     res.OpaqueItems,
 				ReplayScope:     res.ReplayScope,
 				TokensBefore:    tokensBefore,
-				TokensAfter:     EstimateTokens(systemPrompt, msgs[splitIdx:]),
+				TokensAfter:     tailTokens,
 			}
 			return cp, true, nil
 		}
@@ -262,7 +272,7 @@ func (e *Engine) CompactRequest(ctx context.Context, p provider.Provider, req pr
 		WireFormat:      p.WireFormat(),
 		SummaryText:     "[Compacted conversation summary]\n" + summary,
 		TokensBefore:    tokensBefore,
-		TokensAfter:     int64(len(summary)/4) + EstimateTokens(systemPrompt, msgs[splitIdx:]),
+		TokensAfter:     int64(len(summary)/4) + tailTokens,
 	}
 	return cp, true, nil
 }
@@ -432,17 +442,12 @@ func ApplyCheckpoint(cp *schema.CompactionCheckpoint, allMsgs []schema.Message, 
 	if cp == nil {
 		return allMsgs
 	}
+	split := sort.Search(len(allMsgs), func(i int) bool { return allMsgs[i].Seq > cp.ReplacesUpToSeq })
 	var out []schema.Message
 	nativeItems := cp.NativeRawItems()
 	summaryText := strings.TrimSpace(cp.SummaryText)
 	if summaryText == "" {
-		var replaced []schema.Message
-		for _, m := range allMsgs {
-			if m.Seq <= cp.ReplacesUpToSeq {
-				replaced = append(replaced, m)
-			}
-		}
-		summaryText = BuildFallbackSummary(replaced)
+		summaryText = BuildFallbackSummary(allMsgs[:split])
 	}
 	if len(nativeItems) > 0 && cp.WireFormat == activeWireFormat {
 		role := schema.RoleDeveloper
@@ -476,10 +481,30 @@ func ApplyCheckpoint(cp *schema.CompactionCheckpoint, allMsgs []schema.Message, 
 			})
 		}
 	}
-	for _, m := range allMsgs {
-		if m.Seq > cp.ReplacesUpToSeq {
-			out = append(out, m)
+	return append(out, checkpointTail(allMsgs, split, cp.ReplacesUpToSeq)...)
+}
+
+// Keep the exact instructions of the turn crossing the checkpoint. Their
+// position remains fixed as later turns append to the retained tail.
+func checkpointTail(messages []schema.Message, split int, boundary int64) []schema.Message {
+	if split == 0 {
+		return messages
+	}
+	epoch := messages[split-1].TurnEpoch
+	start := split - 1
+	for start > 0 && messages[start-1].TurnEpoch == epoch {
+		start--
+	}
+	var retained []schema.Message
+	for _, msg := range messages[start:split] {
+		if msg.TurnContext != "" {
+			retained = append(retained, schema.Message{
+				Seq: boundary, TurnEpoch: epoch, Role: schema.RoleDeveloper, TurnContext: msg.TurnContext,
+			})
 		}
 	}
-	return out
+	if len(retained) == 0 {
+		return messages[split:]
+	}
+	return append(retained, messages[split:]...)
 }

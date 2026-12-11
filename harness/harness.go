@@ -34,7 +34,8 @@ type TurnRequest struct {
 	Policy                *provider.StablePolicy
 	Manifest              *provider.ToolManifest
 	Context               []TurnContext
-	AuthorizationScope    string // current host authorization; supply scoped context in Context
+	AuthorizationScope    string           // current host authorization; supply scoped context in Context
+	ReplayTranscript      TranscriptReplay `json:"-"`
 	DiagnosticKey         []byte
 	ThreadID              string
 	Prompt                string
@@ -324,6 +325,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 	if err != nil {
 		return finishErr(err)
 	}
+	if err := journal.restoreTurn(runCtx, req, e.compactor.ResolveAutoCompactThreshold(modelSpec)); err != nil {
+		return finishErr(err)
+	}
 	if err := journal.repairInterruptedTools(runCtx); err != nil {
 		return finishErr(err)
 	}
@@ -410,7 +414,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			cp, did, cerr := meter.compact(runCtx, p, provider.CompactRequest{
 				Model: th.Model, Policy: prefix.Policy, Messages: visible, CacheKey: th.ID,
 				AuthorizationScope: req.AuthorizationScope,
-			}, lastInputTokens)
+			}, lastInputTokens, journal.compactedThrough())
 			if err := runCtx.Err(); err != nil {
 				return finishErr(err)
 			}

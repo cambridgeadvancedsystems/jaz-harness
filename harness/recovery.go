@@ -3,9 +3,9 @@ package harness
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
-
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 	"github.com/cambridgeadvancedsystems/jaz-harness/store"
@@ -20,6 +20,7 @@ type turnJournal struct {
 	scope       string
 	wireFormat  string
 	messages    []schema.Message
+	transcript  []schema.Message
 	excludedSeq int64
 	checkpoint  *schema.CompactionCheckpoint
 }
@@ -27,7 +28,7 @@ type turnJournal struct {
 func (e *Engine) openJournal(ctx context.Context, th schema.Thread, wireFormat, authorizationScope string) (*turnJournal, error) {
 	j := &turnJournal{
 		store: e.store, threadID: th.ID, epoch: th.TurnEpoch,
-		scope: historyScope(th.ID, authorizationScope), wireFormat: wireFormat,
+		scope: HistoryScope(th.ID, authorizationScope), wireFormat: wireFormat,
 	}
 	msgs, err := j.store.ListMessages(ctx, j.threadID, 0)
 	if err != nil {
@@ -38,6 +39,13 @@ func (e *Engine) openJournal(ctx context.Context, th schema.Thread, wireFormat, 
 		return nil, err
 	}
 	return j, nil
+}
+
+func (j *turnJournal) compactedThrough() int64 {
+	if j.checkpoint != nil {
+		return j.checkpoint.ReplacesUpToSeq
+	}
+	return 0
 }
 
 func (j *turnJournal) refreshCheckpoint(ctx context.Context) error {
@@ -65,6 +73,9 @@ func (j *turnJournal) lastSeq() int64 {
 }
 
 func (j *turnJournal) visible() []schema.Message {
+	if j.checkpoint == nil && len(j.transcript) > 0 {
+		return slices.Concat(j.transcript, j.messages)
+	}
 	return compact.ApplyCheckpoint(j.checkpoint, j.messages, j.wireFormat)
 }
 
@@ -161,7 +172,8 @@ func authorizedHistory(messages []schema.Message, scope string) ([]schema.Messag
 	return messages, 0
 }
 
-func historyScope(threadID, authorizationScope string) string {
+// HistoryScope identifies the journal authorized for a thread and host scope.
+func HistoryScope(threadID, authorizationScope string) string {
 	if authorizationScope == "" {
 		return ""
 	}
