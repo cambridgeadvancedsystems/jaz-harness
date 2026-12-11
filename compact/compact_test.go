@@ -207,8 +207,10 @@ func TestAutoCompactThresholdRecipeAndOverrides(t *testing.T) {
 	if got := eng.ResolveAutoCompactThreshold(schema.LookupModel("openai", "gpt-5.4")); got != 245_000 {
 		t.Fatalf("gpt-5.4 threshold = %d, want 245000", got)
 	}
-	if got := eng.ResolveAutoCompactThreshold(schema.LookupModel("openai", "gpt-6.2-astra")); got != 244_800 {
-		t.Fatalf("gpt-6.2-astra threshold = %d, want 244800", got)
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.3-astra"} {
+		if got := eng.ResolveAutoCompactThreshold(schema.LookupModel("openai", model)); got != 244_800 {
+			t.Fatalf("%s threshold = %d, want 244800", model, got)
+		}
 	}
 	for _, m := range []string{"gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"} {
 		if got := eng.ResolveAutoCompactThreshold(schema.LookupModel("openai", m)); got != 450_000 {

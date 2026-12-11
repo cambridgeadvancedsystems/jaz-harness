@@ -2,6 +2,8 @@ package schema
 
 import "strings"
 
+const OpenAIAstra63Model = "gpt-6.3-astra"
+
 type ModelSpec struct {
 	ID                       string  `json:"id"`
 	Provider                 string  `json:"provider"`
@@ -133,6 +135,7 @@ func llamaSpec(id string, ctx int64, maxOut int, frac float64, limit int64, inCo
 
 var builtinModelSpecs = []ModelSpec{
 	// OpenAI & Codex OAuth (aligned with Codex models.json effective windows and OpenAI API specs)
+	openaiSpec(OpenAIAstra63Model, 272_000, 128_000, 0.90, 0, 8.00, 0.40, 40.00),
 	openaiSpec("gpt-6.2-sol", 500_000, 128_000, 0.90, 450_000, 2.00, 0.10, 10.00),
 	openaiSpec("gpt-6.2-astra", 272_000, 128_000, 0.90, 244_800, 8.00, 0.40, 40.00),
 	openaiSpec("gpt-6.1-terra", 500_000, 128_000, 0.90, 450_000, 2.00, 0.20, 10.00),

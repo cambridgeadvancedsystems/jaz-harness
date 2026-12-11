@@ -67,6 +67,8 @@ Pass `provider.TurnState` for Codex sticky routing. The harness creates one per 
 
 ## Model Defaults & Upstream Parity
 
+`gpt-6.3-astra` is available for OpenAI and Codex OAuth with fixed efforts `low`, `medium`, `high`, `xhigh`, and `max`. The harness uses Codex 0.177.1's 272,000-token working window and 244,800-token compaction trigger. The public API has a 1,050,000-token context window, 922,000 max input tokens, and 128,000 max output tokens. Codex's Ultra and Persistent modes use the native runtime. API Persistent reasoning uses a separate background Responses workflow. [OpenAI model reference](https://developers.openai.com/api/docs/models/gpt-6.3-astra) · [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+
 Across chat, reasoning, compaction, and image generation, `jaz-harness` tracks the latest official vendor models or matches upstream coding harnesses (**Codex**, **Claude Code**, **Grok CLI**, and **Antigravity / Vertex Gemini**). Callers can always override the model per thread, per turn, or per image request, and compaction runs on the active thread model using the per-model threshold recipe in [AGENTS.md](AGENTS.md).
 
 Canonical defaults are exported by each provider package (`DefaultModel`, `DefaultImageModel`, `openai.DefaultCodexImageModel`, `openaicompat.DefaultMetaModel`, `openaicompat.DefaultOpenRouterModel`) and unified in `schema.ProviderDefaults()` / `schema.DefaultModelForProvider()` / `schema.DefaultImageModelForProvider()` (verified November 2026):

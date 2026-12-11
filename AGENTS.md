@@ -33,6 +33,7 @@ Whenever adding a provider, bumping model catalogs, or modifying `DefaultModel` 
 
 | Model Family | Raw Context Window | Upstream Reference | `jaz-harness` Default Trigger | Notes |
 | --- | --- | --- | --- | --- |
+| `gpt-6.3-astra` | 272,000 Codex default, 872,000 Codex max, 1,050,000 API context | Codex 0.177.1 live catalog uses the [90% default](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/protocol/src/openai_models.rs#L587) | **244,800** | Codex's context meter reserves 5% and reports 258,400 usable tokens at the default window. |
 | `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra` | 500k (1.05M API max) | Codex `models.json`: `context_window=500k`, 90% auto-compact | **450,000** | Uses native `/responses/compact` + readable cross-provider fallback digest |
 | `gpt-6.2-astra` | 272k (1.05M API max) | Codex `models.json`: `context_window=272k`, 90% = 244,800 | **244,800** | Matches Codex effective working window |
 | `gpt-5.4`, `gpt-5` | 400k | Codex ~245k–250k working-window cap | **245,000** | Keeps multi-step coding accuracy sharp well below 400k |

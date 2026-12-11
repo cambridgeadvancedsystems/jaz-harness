@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
@@ -191,6 +192,33 @@ func TestResponsesAffinityAcrossRoutesAndModels(t *testing.T) {
 		if got := string(<-receipts); strings.Contains(got, "private-reasoning") != change.wantNative || !strings.Contains(got, "visible output") {
 			t.Fatalf("incorrect native replay for %+v: %s", change, got)
 		}
+	}
+}
+
+func TestAstraMaxReachesResponses(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body struct {
+			Model     string `json:"model"`
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "gpt-6.3-astra" || body.Reasoning.Effort != "max" {
+			t.Errorf("unexpected request: %+v, error: %v", body, err)
+		}
+		fmt.Fprint(w, codexDone)
+	}))
+	defer srv.Close()
+	client := New(Config{BaseURL: srv.URL, APIKey: "test"})
+	req := provider.Request{Model: "gpt-6.3-astra", ReasoningEffort: "max"}
+	if _, err := client.Stream(t.Context(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	req.ReasoningEffort = "persistent"
+	if _, err := client.Stream(t.Context(), req, nil); err == nil || requests.Load() != 1 {
+		t.Fatalf("persistent request reached the fixed-effort transport: calls=%d error=%v", requests.Load(), err)
 	}
 }
 

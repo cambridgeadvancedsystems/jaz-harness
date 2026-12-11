@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -113,7 +114,11 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 		payload["top_p"] = *req.TopP
 	}
 
-	if effort := normalizeEffort(req.ReasoningEffort); effort != "" {
+	effort, err := normalizeEffort(req.Model, req.ReasoningEffort)
+	if err != nil {
+		return nil, err
+	}
+	if effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 		payload["include"] = []string{"reasoning.encrypted_content"}
 	}
@@ -308,13 +313,31 @@ func stripConfigurationUpdateItems(items []any) []any {
 	return out
 }
 
-func normalizeEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
+// FixedReasoningEfforts returns the known fixed-effort contract for a model.
+func FixedReasoningEfforts(model string) []string {
+	if schema.NormalizeModelSlug(model) == schema.OpenAIAstra63Model {
+		return []string{"low", "medium", "high", "xhigh", "max"}
+	}
+	return nil
+}
+
+func normalizeEffort(model, effort string) (string, error) {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" || effort == "none" {
+		return "", nil
+	}
+	if allowed := FixedReasoningEfforts(model); len(allowed) != 0 {
+		if !slices.Contains(allowed, effort) {
+			return "", fmt.Errorf("openai: reasoning effort %q is unavailable for %s", effort, model)
+		}
+		return effort, nil
+	}
+	switch effort {
 	case "low", "medium", "high", "xhigh":
-		return strings.ToLower(strings.TrimSpace(effort))
+		return effort, nil
 	case "max":
-		return "xhigh"
+		return "xhigh", nil
 	default:
-		return ""
+		return "", nil
 	}
 }
