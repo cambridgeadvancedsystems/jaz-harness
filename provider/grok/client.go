@@ -169,6 +169,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 
 	dialect := c.dialect()
 	dialect.CallNamespace = provider.CallNamespace(scope, body)
+	dialect.ReasoningTextIsSummary = req.Model == "grok-4.7"
 	out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
 	if out.Native != nil {
 		out.Native.ReplayScope = scope

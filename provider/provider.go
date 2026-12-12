@@ -19,6 +19,7 @@ type StreamDeltaKind string
 
 const (
 	DeltaText               StreamDeltaKind = "text"
+	DeltaTextReplace        StreamDeltaKind = "text_replace"
 	DeltaThinking           StreamDeltaKind = "thinking"
 	DeltaToolCallStart      StreamDeltaKind = "tool_call_start"
 	DeltaToolCallArgs       StreamDeltaKind = "tool_call_args"
@@ -41,13 +42,16 @@ type CompactionConfig struct {
 }
 
 type StreamChunk struct {
-	Kind      StreamDeltaKind
-	Text      string
-	Detail    string
-	CallID    string
-	ToolName  string
-	Arguments string
-	Citations []schema.Citation
+	RawReasoning bool
+	TextRunID    string
+	Phase        string
+	Kind         StreamDeltaKind
+	Text         string
+	Detail       string
+	CallID       string
+	ToolName     string
+	Arguments    string
+	Citations    []schema.Citation
 }
 
 type StreamCallback func(StreamChunk)

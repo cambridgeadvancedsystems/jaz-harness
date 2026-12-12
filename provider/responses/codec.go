@@ -20,6 +20,7 @@ type Dialect struct {
 	AllowImageGenerationTool bool
 	AllowXSearchTool         bool
 	AllowOriginalDetail      bool
+	ReasoningTextIsSummary   bool
 	TurnContextRole          schema.Role
 	IsHostedCall             func(callID, name string) bool
 }

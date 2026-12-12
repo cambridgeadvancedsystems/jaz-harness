@@ -44,6 +44,7 @@ type TurnRequest struct {
 	Model                 string // optional per-turn override
 	ReasoningEffort       string // optional per-turn override
 	HostedTools           []schema.HostedTool
+	AssistantPhases       bool
 	EnableWebSearch       *bool
 	EnableImageGeneration *bool // optional per-turn override for native hosted image_generation (OpenAI/Azure)
 	MaxOutputTokens       int
@@ -269,7 +270,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 
 	var (
 		lastInputTokens int64
-		assistantText   strings.Builder
+		assistantText   assistantStream
 		compacted       bool
 		steps           int
 		previousSteps   int
@@ -458,15 +459,18 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		emit := func(ch provider.StreamChunk) {
 			heartbeat("stream:" + string(ch.Kind))
 			switch ch.Kind {
-			case provider.DeltaText:
-				assistantText.WriteString(ch.Text)
-				e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, map[string]any{
-					"delta": ch.Text,
-				})
+			case provider.DeltaText, provider.DeltaTextReplace:
+				if payload := assistantText.apply(ch, req.AssistantPhases); payload != nil {
+					e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, payload)
+				}
 			case provider.DeltaThinking:
-				e.publishEvent(runCtx, th.ID, epoch, schema.EventThinkingDelta, map[string]any{
-					"delta": ch.Text,
-				})
+				if !ch.RawReasoning || !req.AssistantPhases {
+					payload := map[string]any{"delta": ch.Text}
+					if req.AssistantPhases && ch.TextRunID != "" {
+						payload["text_run_id"] = ch.TextRunID
+					}
+					e.publishEvent(runCtx, th.ID, epoch, schema.EventThinkingDelta, payload)
+				}
 			case provider.DeltaHostedToolStart:
 				e.publishHostedToolEvent(runCtx, th.ID, epoch, ch, "running")
 			case provider.DeltaHostedToolComplete:

@@ -29,6 +29,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		sawDone        bool
 		eventName      string
 		startedHosted  = map[string]bool{}
+		assistant      = assistantItems{items: make(map[string]*assistantItem), emit: emit}
 		streamCallIDs  = map[string]string{}
 		emitHostedOnce = func(callID, name, detail string) {
 			if emit == nil {
@@ -71,13 +72,15 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 
 		var ev struct {
-			Type        string          `json:"type"`
-			OutputIndex *int            `json:"output_index"`
-			Delta       string          `json:"delta"`
-			CallID      string          `json:"call_id"`
-			ItemID      string          `json:"item_id"`
-			Item        json.RawMessage `json:"item"`
-			Response    *struct {
+			Type         string          `json:"type"`
+			OutputIndex  *int            `json:"output_index"`
+			ContentIndex int             `json:"content_index"`
+			SummaryIndex int             `json:"summary_index"`
+			Delta        string          `json:"delta"`
+			CallID       string          `json:"call_id"`
+			ItemID       string          `json:"item_id"`
+			Item         json.RawMessage `json:"item"`
+			Response     *struct {
 				ID        string            `json:"id"`
 				Model     string            `json:"model"`
 				Status    string            `json:"status"`
@@ -111,12 +114,17 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 
 		switch evType {
 		case "response.output_text.delta":
+			assistant.delta(ev.ItemID, ev.ContentIndex, ev.Delta)
+		case "response.reasoning_summary_text.delta":
 			if emit != nil && ev.Delta != "" {
-				emit(provider.StreamChunk{Kind: provider.DeltaText, Text: ev.Delta})
+				emit(provider.StreamChunk{Kind: provider.DeltaThinking, Text: ev.Delta, TextRunID: partID(ev.ItemID, ev.SummaryIndex)})
 			}
-		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		case "response.reasoning_text.delta":
 			if emit != nil && ev.Delta != "" {
-				emit(provider.StreamChunk{Kind: provider.DeltaThinking, Text: ev.Delta})
+				emit(provider.StreamChunk{
+					Kind: provider.DeltaThinking, Text: ev.Delta, TextRunID: partID(ev.ItemID, ev.ContentIndex),
+					RawReasoning: !d.ReasoningTextIsSummary,
+				})
 			}
 		case "response.image_generation_call.in_progress", "response.image_generation_call.generating":
 			emitHostedOnce(firstNonEmpty(ev.ItemID, ev.CallID), "image_generation", "")
@@ -127,8 +135,12 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 					ID     string `json:"id"`
 					CallID string `json:"call_id"`
 					Name   string `json:"name"`
+					Phase  string `json:"phase"`
 				}
 				if json.Unmarshal(ev.Item, &meta) == nil {
+					if meta.Type == "message" && meta.ID != "" {
+						assistant.item(meta.ID).phase = meta.Phase
+					}
 					if meta.Type == "function_call" && meta.CallID == "" && meta.ID != "" {
 						meta.CallID = provider.MissingCallID("call_", provider.ReplayScope(d.CallNamespace, respID), 0, []byte(meta.ID))
 						streamCallIDs[meta.ID] = meta.CallID
@@ -146,6 +158,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			}
 		case "response.output_item.done":
 			if len(ev.Item) > 0 {
+				assistant.complete(ev.Item)
 				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, ev.Item)
 				_, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
 				if emit != nil && hostedDone != nil {
@@ -165,6 +178,9 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 					stopReason = ev.Response.Status
 				}
 				rawItems = ev.Response.Output
+				for _, item := range rawItems {
+					assistant.complete(item)
+				}
 				respCitations = parseTopLevelCitations(ev.Response.Citations)
 			}
 		case "response.failed", "error":
