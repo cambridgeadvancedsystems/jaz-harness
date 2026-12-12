@@ -19,9 +19,6 @@ type assistantRun struct {
 
 func (s *assistantStream) apply(chunk provider.StreamChunk, typed bool) map[string]any {
 	if !typed {
-		if chunk.Kind == provider.DeltaTextReplace {
-			return nil
-		}
 		chunk.TextRunID = ""
 		chunk.Phase = ""
 	}
@@ -33,7 +30,9 @@ func (s *assistantStream) apply(chunk provider.StreamChunk, typed bool) map[stri
 		}
 	} else {
 		payload["text_run_id"] = chunk.TextRunID
-		payload["assistant_phase"] = chunk.Phase
+		if chunk.Phase != "" {
+			payload["assistant_phase"] = chunk.Phase
+		}
 		if s.byID == nil {
 			s.byID = make(map[string]int)
 		}

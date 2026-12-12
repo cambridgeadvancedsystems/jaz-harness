@@ -80,6 +80,7 @@ func (c *Client) dialect() responses.Dialect {
 		AllowImageGenerationTool: !c.isCodexRoute(),
 		AllowXSearchTool:         false,
 		AllowOriginalDetail:      true,
+		AssistantPhases:          true,
 	}
 }
 

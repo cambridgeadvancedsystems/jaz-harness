@@ -2,14 +2,17 @@ package harness_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/cambridgeadvancedsystems/jaz-harness/provider/factory"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider/openai"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 	"github.com/cambridgeadvancedsystems/jaz-harness/store"
@@ -26,9 +29,9 @@ data: {"type":"response.reasoning_text.delta","item_id":"rs","content_index":0,"
 
 data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"Public summary"}]}}
 
-data: {"type":"response.output_item.added","output_index":2,"item":{"type":"message","role":"assistant","id":"finding","phase":"partial_answer","content":[]}}
-
 data: {"type":"response.output_text.delta","item_id":"finding","content_index":0,"delta":"One result. "}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"message","role":"assistant","id":"finding","phase":"partial_answer","content":[]}}
 
 data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","role":"assistant","id":"finding","phase":"partial_answer","content":[{"type":"output_text","text":"One result. "}]}}
 
@@ -112,7 +115,9 @@ data: {"type":"response.completed","response":{"id":"resp","status":"completed"}
 	for _, event := range typedEvents {
 		switch event.Type {
 		case schema.EventThinkingDelta:
-			typedThought = append(typedThought, event.Payload["delta"])
+			if text, ok := event.Payload["delta"].(string); ok {
+				typedThought = append(typedThought, text)
+			}
 		case schema.EventAssistantDelta:
 			if phase, _ := event.Payload["assistant_phase"].(string); phase != "" {
 				phaseEvents = append(phaseEvents, phase)
@@ -126,5 +131,90 @@ data: {"type":"response.completed","response":{"id":"resp","status":"completed"}
 		!reflect.DeepEqual(typedThought, []any{"Public summary"}) ||
 		!reflect.DeepEqual(legacyThought, []any{"Public summary", "Private reasoning"}) {
 		t.Fatalf("incorrect display events: phases=%v typed=%v legacy=%v", phaseEvents, typedThought, legacyThought)
+	}
+}
+
+func TestAssistantPhaseDisplayKeepsProviderRequestsAndReplayBytes(t *testing.T) {
+	responsesText := `{"type":"response.output_text.delta","item_id":"answer","content_index":0,"delta":"answer"}`
+	claudeThinking := `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"thinking","signature":"signed-thought"}}`
+	for _, tc := range []struct {
+		route  string
+		events []string
+	}{
+		{"openai", []string{responsesText, responseDone}},
+		{"codex_oauth", []string{responsesText, responseDone}},
+		{"azure_openai", []string{responsesText, responseDone}},
+		{"grok", []string{responsesText, responseDone}},
+		{"anthropic", []string{claudeStart, claudeText, claudeThinking, claudeEnd}},
+		{"vertex_anthropic", []string{claudeStart, claudeText, claudeThinking, claudeEnd}},
+		{"gemini", []string{geminiDone}},
+		{"vertex", []string{geminiDone}},
+		{"vertex_interactions", []string{interactionsDone}},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			requests := make(chan []byte, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read request", http.StatusBadRequest)
+					return
+				}
+				requests <- body
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeEvents(w, tc.events...)
+			}))
+			defer server.Close()
+			run := func(typed bool) [][]byte {
+				t.Helper()
+				p, err := factory.New(factory.ProfileConfig{
+					Provider: tc.route, RelayMode: true, APIKey: "fixture-key",
+					BaseURL: server.URL, HTTPClient: server.Client(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				providers := provider.NewRegistry()
+				providers.Register(tc.route, p)
+				journal := store.NewMemoryStore()
+				engine := harness.New(harness.Config{EnableNativeCache: true}, journal, providers, nil, nil, nil)
+				thread, err := engine.CreateThread(t.Context(), schema.Thread{
+					ID: "prefix-test", Provider: tc.route, SystemPrompt: "Stable system instructions",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, prompt := range []string{"Find the answer", "Continue"} {
+					if _, err := engine.RunTurn(t.Context(), harness.TurnRequest{
+						ThreadID: thread.ID, Prompt: prompt, AssistantPhases: typed,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				messages, err := journal.ListMessages(t.Context(), thread.ID, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(messages) != 4 {
+					t.Fatalf("expected two stored assistant turns, got %d messages", len(messages))
+				}
+				wire := [][]byte{<-requests, <-requests}
+				for _, index := range []int{1, 3} {
+					if messages[index].Native == nil {
+						t.Fatal("missing provider-native replay")
+					}
+					raw, err := json.Marshal(messages[index].Native)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wire = append(wire, raw)
+				}
+				return wire
+			}
+			legacy := run(false)
+			typed := run(true)
+			if !slices.EqualFunc(legacy, typed, bytes.Equal) {
+				t.Fatalf("presentation changed provider requests or raw replay\nlegacy=%q\ntyped=%q", legacy, typed)
+			}
+		})
 	}
 }

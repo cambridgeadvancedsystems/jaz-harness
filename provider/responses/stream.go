@@ -29,7 +29,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		sawDone        bool
 		eventName      string
 		startedHosted  = map[string]bool{}
-		assistant      = assistantItems{items: make(map[string]*assistantItem), emit: emit}
+		assistant      = assistantItems{emit: emit}
 		streamCallIDs  = map[string]string{}
 		emitHostedOnce = func(callID, name, detail string) {
 			if emit == nil {
@@ -48,6 +48,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			})
 		}
 	)
+
+	if d.AssistantPhases && emit != nil {
+		assistant.items = make(map[string]*assistantItem)
+	}
 
 	isHosted := func(callID, name string) bool {
 		return d.IsHostedCall != nil && d.IsHostedCall(callID, name)
@@ -138,8 +142,8 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 					Phase  string `json:"phase"`
 				}
 				if json.Unmarshal(ev.Item, &meta) == nil {
-					if meta.Type == "message" && meta.ID != "" {
-						assistant.item(meta.ID).phase = meta.Phase
+					if meta.Type == "message" {
+						assistant.start(meta.ID, meta.Phase)
 					}
 					if meta.Type == "function_call" && meta.CallID == "" && meta.ID != "" {
 						meta.CallID = provider.MissingCallID("call_", provider.ReplayScope(d.CallNamespace, respID), 0, []byte(meta.ID))

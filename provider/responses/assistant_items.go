@@ -2,6 +2,8 @@ package responses
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,12 +41,25 @@ func (s assistantItems) item(id string) *assistantItem {
 	return item
 }
 
+func (s assistantItems) start(id, phase string) {
+	if s.items == nil || id == "" || phase == "" {
+		return
+	}
+	item := s.item(id)
+	item.phase = phase
+	for _, index := range slices.Sorted(maps.Keys(item.parts)) {
+		part := item.parts[index]
+		s.replace(id, index, part, part.text.String(), phase)
+	}
+}
+
 func (s assistantItems) delta(id string, index int, text string) {
 	if s.emit == nil || text == "" {
 		return
 	}
-	chunk := provider.StreamChunk{Kind: provider.DeltaText, Text: text, TextRunID: partID(id, index)}
-	if id != "" {
+	chunk := provider.StreamChunk{Kind: provider.DeltaText, Text: text}
+	if s.items != nil && id != "" {
+		chunk.TextRunID = partID(id, index)
 		item := s.item(id)
 		part := item.parts[index]
 		if part == nil {
@@ -58,7 +73,7 @@ func (s assistantItems) delta(id string, index int, text string) {
 }
 
 func (s assistantItems) complete(raw json.RawMessage) {
-	if s.emit == nil {
+	if s.items == nil {
 		return
 	}
 	var wire struct {
@@ -93,12 +108,16 @@ func (s assistantItems) complete(raw json.RawMessage) {
 			part = &assistantPart{}
 			item.parts[index] = part
 		}
-		if part.text.String() == value.Text && part.phase == item.phase {
-			continue
-		}
-		part.text.Reset()
-		part.text.WriteString(value.Text)
-		part.phase = item.phase
-		s.emit(provider.StreamChunk{Kind: provider.DeltaTextReplace, Text: value.Text, TextRunID: partID(wire.ID, index), Phase: item.phase})
+		s.replace(wire.ID, index, part, value.Text, item.phase)
 	}
+}
+
+func (s assistantItems) replace(id string, index int, part *assistantPart, text, phase string) {
+	if part.text.String() == text && part.phase == phase {
+		return
+	}
+	part.text.Reset()
+	part.text.WriteString(text)
+	part.phase = phase
+	s.emit(provider.StreamChunk{Kind: provider.DeltaTextReplace, Text: text, TextRunID: partID(id, index), Phase: phase})
 }

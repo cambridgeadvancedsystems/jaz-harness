@@ -456,21 +456,32 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			PriorCacheThroughSeq: journal.priorSampledThrough(),
 		}).ResolvePrefix()
 
+		var replayBoundarySent bool
 		emit := func(ch provider.StreamChunk) {
+			if ch.Kind == provider.DeltaTextReplace && !req.AssistantPhases {
+				return
+			}
 			heartbeat("stream:" + string(ch.Kind))
+			if ch.Kind != provider.DeltaThinking || !ch.RawReasoning {
+				replayBoundarySent = false
+			}
 			switch ch.Kind {
 			case provider.DeltaText, provider.DeltaTextReplace:
-				if payload := assistantText.apply(ch, req.AssistantPhases); payload != nil {
-					e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, payload)
-				}
+				payload := assistantText.apply(ch, req.AssistantPhases)
+				e.publishEvent(runCtx, th.ID, epoch, schema.EventAssistantDelta, payload)
 			case provider.DeltaThinking:
-				if !ch.RawReasoning || !req.AssistantPhases {
-					payload := map[string]any{"delta": ch.Text}
-					if req.AssistantPhases && ch.TextRunID != "" {
-						payload["text_run_id"] = ch.TextRunID
+				if req.AssistantPhases && ch.RawReasoning {
+					if !replayBoundarySent {
+						e.publishEvent(runCtx, th.ID, epoch, schema.EventThinkingDelta, map[string]any{"replay_boundary": true})
+						replayBoundarySent = true
 					}
-					e.publishEvent(runCtx, th.ID, epoch, schema.EventThinkingDelta, payload)
+					break
 				}
+				payload := map[string]any{"delta": ch.Text}
+				if req.AssistantPhases && ch.TextRunID != "" {
+					payload["text_run_id"] = ch.TextRunID
+				}
+				e.publishEvent(runCtx, th.ID, epoch, schema.EventThinkingDelta, payload)
 			case provider.DeltaHostedToolStart:
 				e.publishHostedToolEvent(runCtx, th.ID, epoch, ch, "running")
 			case provider.DeltaHostedToolComplete:
