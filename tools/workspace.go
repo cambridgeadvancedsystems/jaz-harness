@@ -23,11 +23,14 @@ const (
 type LazyExecutorFunc func(ctx context.Context) (executor.Executor, error)
 
 type WorkspaceToolset struct {
-	acquire        LazyExecutorFunc
-	maxOutputBytes int
-	mu             sync.Mutex
-	exec           executor.Executor
-	loadedRule     bool
+	// AuthorizeChildWrite runs after attachment and immediately before
+	// each rooted mutation, against the exact executor that will receive it.
+	AuthorizeChildWrite func(context.Context, executor.Executor, string) error
+	acquire             LazyExecutorFunc
+	maxOutputBytes      int
+	mu                  sync.Mutex
+	exec                executor.Executor
+	loadedRule          bool
 }
 
 func NewWorkspaceToolset(acquire LazyExecutorFunc) *WorkspaceToolset {

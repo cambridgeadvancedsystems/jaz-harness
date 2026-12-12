@@ -66,3 +66,20 @@ data: {"type":"response.output_item.done","output_index":1,"item":{"type":"funct
 		})
 	}
 }
+
+func TestIncompleteRequiresConfirmedOutputLimitWithoutRefusal(t *testing.T) {
+	const limited = `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}`
+	const refused = `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"},{"type":"refusal","refusal":"declined"}]}]}}`
+	const tool = `data: {"type":"response.output_item.done","item":{"type":"function_call","name":"edit_file","call_id":"c","arguments":"{}"}}`
+	for _, test := range []struct{ stream, want string }{
+		{limited, "max_output_tokens"},
+		{strings.Replace(limited, "max_output_tokens", "content_filter", 1), "incomplete"},
+		{refused, "refusal"},
+		{tool + "\n\n" + limited, "incomplete"},
+	} {
+		resp, err := ParseSSE(strings.NewReader(test.stream+"\n\n"), Dialect{ProviderID: "openai"}, "", nil)
+		if err != nil || resp.StopReason != test.want {
+			t.Fatalf("expected %s, got %s, %v", test.want, resp.StopReason, err)
+		}
+	}
+}

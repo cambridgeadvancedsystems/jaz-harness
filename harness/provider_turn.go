@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
@@ -25,6 +26,18 @@ func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Reque
 	resp, err := send("generation")
 	if err != nil {
 		return resp, err
+	}
+	// A failed threshold compaction can pause without a summary. Retry
+	// exactly the same history once, without the edit or any synthetic input.
+	if resp.StopReason == "compaction" && req.Compaction != nil && p.WireFormat() == "anthropic_messages" && !hasCompactionSummary(resp) {
+		if err := nextStep(); err != nil {
+			return resp, err
+		}
+		req.Compaction = nil
+		resp, err = send("compaction_resume")
+		if err != nil {
+			return resp, err
+		}
 	}
 	if resp.ContextInputTokens == 0 {
 		resp.ContextInputTokens = resp.Usage.InputTokens
@@ -56,6 +69,12 @@ func streamTurnStep(ctx context.Context, p provider.Provider, req provider.Reque
 	return resp, nil
 }
 
+func hasCompactionSummary(resp provider.Response) bool {
+	return slices.ContainsFunc(resp.Blocks, func(block schema.ContentBlock) bool {
+		return block.Type == schema.BlockCompaction && strings.TrimSpace(block.Text) != ""
+	})
+}
+
 func combineContinuation(prior, next provider.Response) provider.Response {
 	next.Blocks = append(prior.Blocks, next.Blocks...)
 	next.Usage.Add(prior.Usage)
@@ -81,6 +100,9 @@ func (e *Engine) persistServerCompaction(ctx context.Context, th schema.Thread, 
 		block := resp.Blocks[i]
 		if block.Type != schema.BlockCompaction {
 			continue
+		}
+		if journal.wireFormat == "anthropic_messages" && strings.TrimSpace(block.Text) == "" {
+			return nil, nil, false, fmt.Errorf("empty Anthropic compaction summary")
 		}
 		checkpoint := schema.CompactionCheckpoint{
 			ThreadID: th.ID, ReplacesUpToSeq: prevSeq, Provider: th.Provider, WireFormat: journal.wireFormat,
@@ -133,4 +155,23 @@ func partialAssistantResponse(resp provider.Response) provider.Response {
 	resp.Blocks = blocks
 	resp.Native = nil
 	return resp
+}
+
+func canContinueText(resp provider.Response) bool {
+	switch strings.ToLower(resp.StopReason) {
+	case "max_tokens", "max_output_tokens", "finish_reason_max_tokens", "length":
+	default:
+		return false
+	}
+	text := false
+	for _, block := range resp.Blocks {
+		switch block.Type {
+		case schema.BlockText:
+			text = text || strings.TrimSpace(block.Text) != ""
+		case schema.BlockThinking, schema.BlockRedactedThinking:
+		default:
+			return false
+		}
+	}
+	return text
 }

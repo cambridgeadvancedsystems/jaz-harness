@@ -140,10 +140,22 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 			}
 
 			e := newEngine()
-			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex", TurnEpoch: 4})
+			th, err := e.CreateThread(t.Context(), schema.Thread{Provider: "vertex", TurnEpoch: 3})
 			if err != nil {
 				t.Fatal(err)
 			}
+			var checkpoint *harness.TurnContinuation
+			_, err = e.RunTurn(t.Context(), harness.TurnRequest{
+				ThreadID: th.ID, Prompt: "Original user input",
+				Checkpoint: func(_ context.Context, cp harness.TurnContinuation) error {
+					checkpoint = &cp
+					return context.Canceled
+				},
+			})
+			if err == nil || checkpoint == nil {
+				t.Fatal("expected interruption before sampling")
+			}
+			th.TurnEpoch = 4
 			appendMessage := func(role schema.Role, blocks []schema.ContentBlock, nativePart string) {
 				t.Helper()
 				msg := schema.Message{TurnEpoch: 4, Role: role, Blocks: blocks}
@@ -163,7 +175,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			appendMessage(schema.RoleUser, []schema.ContentBlock{modelText("Original user input")}, "")
+
 			wantTail := "Please continue."
 			wantNative := signedReply
 			if phase == "after trailing signed text" {
@@ -209,7 +221,7 @@ func TestVertexColdResumeAndCompaction(t *testing.T) {
 			e = newEngine()
 			result, err := e.RunTurn(t.Context(), harness.TurnRequest{
 				ThreadID: th.ID,
-				Resume:   &harness.TurnContinuation{Steps: 1},
+				Resume:   checkpoint,
 			})
 			if err != nil || result.AssistantText != "Resumed" || result.TurnEpoch != th.TurnEpoch {
 				t.Fatalf("cold resume = %+v, %v", result, err)

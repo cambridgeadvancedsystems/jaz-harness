@@ -94,7 +94,7 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	active := false
 	for i, step := range args.Plan {
-		content := strings.TrimSpace(step.Step)
+		content := strings.Trim(step.Step, " \t")
 		if !plainPlanStep(content) {
 			return "", fmt.Errorf("plan step %d must be a plain-text line of 1–240 characters", i+1)
 		}
@@ -121,16 +121,25 @@ func updatePlan(ctx context.Context, raw json.RawMessage) (string, error) {
 }
 
 func plainPlanStep(text string) bool {
-	if text == "" || utf8.RuneCountInString(text) > 240 || strings.ContainsAny(text, "\r\n") || text == "#" {
+	if text == "" || utf8.RuneCountInString(text) > 240 || strings.ContainsAny(text, "\r\n\v\f\u0085\u2028\u2029") {
 		return false
 	}
-	for _, prefix := range []string{"# ", "##", "- ", "* ", "+ ", "> ", "```", "|"} {
+	for _, prefix := range []string{"##", "```", "~~~", "|"} {
 		if strings.HasPrefix(text, prefix) {
 			return false
 		}
 	}
+	// Reject formatting at the tool boundary. Keep meaningful text like
+	// "1.5" or "-flag" intact.
 	label := strings.TrimLeft(text, "0123456789")
-	return label == text || !strings.HasPrefix(label, ". ") && !strings.HasPrefix(label, ") ")
+	if label != text {
+		return !startsPlanMarker(label, ".)")
+	}
+	return !startsPlanMarker(text, "#-*+>")
+}
+
+func startsPlanMarker(text, markers string) bool {
+	return len(text) > 0 && strings.ContainsRune(markers, rune(text[0])) && (len(text) == 1 || text[1] == ' ' || text[1] == '\t')
 }
 
 func invokeSubagent(ctx context.Context, raw json.RawMessage) (Result, error) {

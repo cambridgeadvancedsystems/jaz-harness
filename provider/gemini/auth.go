@@ -60,13 +60,10 @@ func (creds requestCredentials) apply(headers http.Header) {
 	}
 }
 
-func (c *Client) replayOwner(creds requestCredentials, authorizationScope string) string {
+func (c *Client) replayOwner(creds requestCredentials) string {
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
 	if creds.principal != "" {
 		return provider.ReplayScope("vertex-principal/v1", c.cfg.Project, creds.principal, string(headers))
-	}
-	if c.cfg.RelayMode && authorizationScope != "" {
-		return provider.ReplayScope("", string(headers))
 	}
 	// Bearer-only Vertex sources retain token-bound isolation.
 	return provider.ReplayScope(creds.secret, string(headers))

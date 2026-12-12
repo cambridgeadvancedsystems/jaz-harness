@@ -90,7 +90,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 		payload["instructions"] = req.SystemPrompt
 	}
 	if req.MaxOutputTokens > 0 {
-		payload["max_output_tokens"] = req.MaxOutputTokens
+		payload["max_output_tokens"] = schema.LookupModel(c.ID(), req.Model).OutputLimit(req.MaxOutputTokens)
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
@@ -112,12 +112,8 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
 	endpoint := c.cfg.BaseURL + "/responses"
-	credential := c.cfg.APIKey
-	if c.cfg.RelayMode && req.AuthorizationScope != "" {
-		credential = ""
-	}
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(credential, string(headers))
+	owner := provider.ReplayScope(c.cfg.APIKey, string(headers))
 	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)

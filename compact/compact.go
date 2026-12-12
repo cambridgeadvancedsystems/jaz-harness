@@ -299,7 +299,7 @@ func (e *Engine) generateSummary(
 		ThreadID: req.CacheKey, CacheKey: req.CacheKey, Model: req.Model,
 		Prefix:       &provider.PromptPrefix{Policy: policy},
 		SystemPrompt: policy.Instructions, Messages: summaryMsgs, MaxOutputTokens: maxTokens,
-		EnableNativeCache: true, AuthorizationScope: req.AuthorizationScope, Diagnostics: req.Diagnostics,
+		EnableNativeCache: true, AuthorizationScope: req.AuthorizationScope, CredentialScope: req.CredentialScope, Diagnostics: req.Diagnostics,
 	}
 	summaryReq.Diagnostics.Kind = "summary"
 	resp, err := p.Stream(ctx, summaryReq, nil)

@@ -15,6 +15,11 @@ type anthropicMessage struct {
 	Content []map[string]any `json:"content"`
 }
 
+func hasSummary(block map[string]any) bool {
+	summary, _ := block["content"].(string)
+	return block["type"] == "compaction" && strings.TrimSpace(summary) != ""
+}
+
 func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropicMessage {
 	var out []anthropicMessage
 
@@ -39,6 +44,9 @@ func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropi
 				decoder := json.NewDecoder(bytes.NewReader(raw))
 				decoder.UseNumber()
 				if decoder.Decode(&obj) == nil && obj != nil {
+					if obj["type"] == "compaction" && !hasSummary(obj) {
+						continue
+					}
 					delete(obj, "cache_control")
 					nativeBlocks = append(nativeBlocks, obj)
 				}
@@ -47,8 +55,10 @@ func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropi
 			if m.Role == schema.RoleUser || m.Role == schema.RoleTool {
 				role = "user"
 			}
-			appendBlocks(role, nativeBlocks)
-			continue
+			if len(nativeBlocks) > 0 {
+				appendBlocks(role, nativeBlocks)
+				continue
+			}
 		}
 
 		for _, b := range m.Blocks {
@@ -56,7 +66,7 @@ func buildAnthropicMessages(msgs []schema.Message, wireFormat string) []anthropi
 			case schema.BlockCompaction:
 				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == wireFormat {
 					var obj map[string]any
-					if json.Unmarshal(b.ProviderOpaque, &obj) == nil && obj != nil {
+					if json.Unmarshal(b.ProviderOpaque, &obj) == nil && hasSummary(obj) {
 						appendBlocks("assistant", []map[string]any{obj})
 						continue
 					}

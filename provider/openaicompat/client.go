@@ -113,7 +113,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 		"stream_options": map[string]any{"include_usage": true},
 	}
 	if req.MaxOutputTokens > 0 {
-		payload["max_tokens"] = req.MaxOutputTokens
+		payload["max_tokens"] = schema.LookupModel(c.ID(), req.Model).OutputLimit(req.MaxOutputTokens)
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature

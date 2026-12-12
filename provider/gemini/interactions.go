@@ -205,7 +205,7 @@ func (c *Client) buildInteractionsRequestBody(req provider.Request) ([]byte, err
 
 	genCfg := map[string]any{}
 	if req.MaxOutputTokens > 0 {
-		genCfg["max_output_tokens"] = req.MaxOutputTokens
+		genCfg["max_output_tokens"] = schema.LookupModel(c.ID(), req.Model).OutputLimit(req.MaxOutputTokens)
 	}
 	if !isGemini4Model(cleanModel) {
 		if req.Temperature != nil {

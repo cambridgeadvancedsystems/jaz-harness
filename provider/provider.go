@@ -59,7 +59,9 @@ type StreamCallback func(StreamChunk)
 type Request struct {
 	PriorCacheThroughSeq int64 // last durable input boundary sampled by a prior response
 	Prefix               *PromptPrefix
-	AuthorizationScope   string     // host-owned history and credential partition
+	AuthorizationScope   string // host-owned history partition
+	CredentialScope      string // stable relay account generation, independent of the grant
+	TaskBudgetTokens     int
 	TurnState            *TurnState // optional logical-turn routing state
 	Diagnostics          Diagnostics
 	ThreadID             string
@@ -109,6 +111,7 @@ func IsTruncatedStopReason(reason string) bool {
 type CompactRequest struct {
 	Policy             StablePolicy
 	AuthorizationScope string
+	CredentialScope    string
 	Diagnostics        Diagnostics
 	Model              string
 	SystemPrompt       string

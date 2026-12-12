@@ -145,7 +145,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 
 	genCfg := map[string]any{}
 	if req.MaxOutputTokens > 0 {
-		genCfg["maxOutputTokens"] = req.MaxOutputTokens
+		genCfg["maxOutputTokens"] = schema.LookupModel(c.ID(), req.Model).OutputLimit(req.MaxOutputTokens)
 	}
 	// Gemini 4 recommends omitting temperature and topP for thinking models.
 	if !gem4 {
@@ -247,7 +247,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if err != nil {
 		return out, err
 	}
-	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, c.replayOwner(creds, req.AuthorizationScope))
+	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, c.replayOwner(creds))
 	if req.ContinuationScope != "" && req.ContinuationScope != scope {
 		return out, errors.New("gemini continuation authorization scope changed")
 	}

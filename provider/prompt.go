@@ -83,8 +83,9 @@ func (m *ToolManifest) UnmarshalJSON(wire []byte) error {
 }
 
 type PromptPrefix struct {
-	Policy   StablePolicy
-	Manifest ToolManifest
+	Compaction *CompactionConfig
+	Policy     StablePolicy
+	Manifest   ToolManifest
 }
 
 // ResolvePrefix also supports callers that still use the original flat fields.

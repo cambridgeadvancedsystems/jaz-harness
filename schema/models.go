@@ -5,19 +5,22 @@ import "strings"
 const OpenAIAstra63Model = "gpt-6.3-astra"
 
 type ModelSpec struct {
-	ID                       string  `json:"id"`
-	Provider                 string  `json:"provider"`
-	ContextWindow            int64   `json:"context_window"`
-	MaxOutputTokens          int     `json:"max_output_tokens"`
-	AutoCompactFraction      float64 `json:"auto_compact_fraction"`
-	AutoCompactTokenLimit    int64   `json:"auto_compact_token_limit,omitempty"`
-	SupportsReasoning        bool    `json:"supports_reasoning"`
-	SupportsPromptCache      bool    `json:"supports_prompt_cache"`
-	SupportsRemoteCompaction bool    `json:"supports_remote_compaction"`
-	SupportsNativeToolSearch bool    `json:"supports_native_tool_search"`
-	InputCostPerMillion      float64 `json:"input_cost_per_million"`
-	CachedCostPerMillion     float64 `json:"cached_cost_per_million"`
-	OutputCostPerMillion     float64 `json:"output_cost_per_million"`
+	ID                       string   `json:"id"`
+	Provider                 string   `json:"provider"`
+	ContextWindow            int64    `json:"context_window"`
+	MaxOutputTokens          int      `json:"max_output_tokens"`
+	AutoCompactFraction      float64  `json:"auto_compact_fraction"`
+	AutoCompactTokenLimit    int64    `json:"auto_compact_token_limit,omitempty"`
+	AdaptiveThinking         bool     `json:"adaptive_thinking,omitempty"`
+	SupportsTaskBudget       bool     `json:"supports_task_budget,omitempty"`
+	ReasoningEfforts         []string `json:"reasoning_efforts,omitempty"`
+	SupportsReasoning        bool     `json:"supports_reasoning"`
+	SupportsPromptCache      bool     `json:"supports_prompt_cache"`
+	SupportsRemoteCompaction bool     `json:"supports_remote_compaction"`
+	SupportsNativeToolSearch bool     `json:"supports_native_tool_search"`
+	InputCostPerMillion      float64  `json:"input_cost_per_million"`
+	CachedCostPerMillion     float64  `json:"cached_cost_per_million"`
+	OutputCostPerMillion     float64  `json:"output_cost_per_million"`
 }
 
 // AutoCompactThreshold returns the quality-tuned default auto-compaction
@@ -80,10 +83,10 @@ func anthropicSpec(id string, ctx int64, maxOut int, frac float64, limit int64, 
 		SupportsReasoning:        true,
 		SupportsPromptCache:      true,
 		SupportsRemoteCompaction: true,
-		SupportsNativeToolSearch: true,
-		InputCostPerMillion:      inCost,
-		CachedCostPerMillion:     cachedCost,
-		OutputCostPerMillion:     outCost,
+
+		InputCostPerMillion:  inCost,
+		CachedCostPerMillion: cachedCost,
+		OutputCostPerMillion: outCost,
 	}
 }
 
@@ -190,7 +193,9 @@ var builtinModelSpecs = []ModelSpec{
 
 func BuiltinModels() []ModelSpec {
 	out := make([]ModelSpec, len(builtinModelSpecs))
-	copy(out, builtinModelSpecs)
+	for i, spec := range builtinModelSpecs {
+		out[i] = spec.forRoute(spec.Provider)
+	}
 	return out
 }
 
@@ -215,7 +220,7 @@ func LookupModel(providerName, modelID string) ModelSpec {
 		}
 	}
 	if bestIdx >= 0 {
-		out := builtinModelSpecs[bestIdx]
+		out := builtinModelSpecs[bestIdx].forRoute(providerName)
 		out.ID = modelID
 		if providerName != "" {
 			out.Provider = providerName

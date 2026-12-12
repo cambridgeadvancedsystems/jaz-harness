@@ -90,6 +90,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 		return anthropic.New(anthropic.Config{
 			ProviderID:   "bedrock_anthropic",
 			Mode:         anthropic.ModeBedrock,
+			RelayMode:    cfg.RelayMode,
 			BaseURL:      cfg.BaseURL,
 			AWS:          cfg.AWS,
 			ExtraHeaders: cfg.ExtraHeaders,

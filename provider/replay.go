@@ -19,6 +19,11 @@ func ReplayScope(parts ...string) string {
 }
 
 func (r Request) ReplayScope(providerID, wire, route, owner string) string {
+	// Only an authenticated relay host supplies this identity. Direct
+	// callers keep the adapter's credential-derived owner.
+	if r.CredentialScope != "" {
+		owner = ReplayScope("relay/v1", r.CredentialScope)
+	}
 	thread := r.ThreadID
 	if thread == "" {
 		thread = r.CacheKey

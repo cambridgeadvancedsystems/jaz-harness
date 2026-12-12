@@ -21,7 +21,7 @@ type Diagnostics struct {
 	Key       []byte
 	TurnEpoch int64
 	Sequence  int
-	Kind      string // generation, continuation, remote_compaction, summary, summary_continuation
+	Kind      string // generation, continuation, compaction_resume, remote_compaction, summary, summary_continuation
 }
 
 type SegmentDigest struct {

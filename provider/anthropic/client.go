@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +30,8 @@ const (
 	BetaAdvancedToolUse  = "advanced-tool-use-2025-11-20"
 	BetaCompaction       = "compact-2026-01-12"
 	BetaInterleavedThink = "interleaved-thinking-2025-05-14"
-	defaultMaxTokens     = 16384
-	maxCacheBreakpoints  = 4
+
+	maxCacheBreakpoints = 4
 )
 
 type Mode string
@@ -150,7 +151,8 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		betas = append(betas, b)
 	}
 
-	tools, hasWebFetch, hasDeferred := buildAnthropicTools(req.Tools, req.HostedTools, req.NativeToolSearch)
+	spec := schema.LookupModel(c.ID(), req.Model)
+	tools, hasWebFetch, hasDeferred := buildAnthropicTools(req.Tools, req.HostedTools, req.NativeToolSearch && spec.SupportsNativeToolSearch)
 	if hasWebFetch {
 		addBeta(BetaWebFetch)
 	}
@@ -171,21 +173,14 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 		applyConversationCacheBreakpoints(messages, remaining, req.PriorCacheThroughSeq)
 	}
 
-	maxTokens := req.MaxOutputTokens
-	if maxTokens <= 0 {
-		maxTokens = defaultMaxTokens
-	}
-
-	thinkingBudget := mapThinkingBudget(req.ReasoningEffort)
+	maxTokens := spec.OutputLimit(req.MaxOutputTokens)
+	effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
 	forcedTool := req.ToolChoice != nil && (req.ToolChoice.Mode == "required" || req.ToolChoice.Mode == "tool")
-	if forcedTool {
-		thinkingBudget = 0
+	if forcedTool || effort == "none" {
+		effort = ""
 	}
-	if thinkingBudget > 0 {
-		addBeta(BetaInterleavedThink)
-		if maxTokens <= thinkingBudget {
-			maxTokens = thinkingBudget + 8192
-		}
+	if effort != "" && len(spec.ReasoningEfforts) > 0 && !slices.Contains(spec.ReasoningEfforts, effort) {
+		return nil, nil, fmt.Errorf("anthropic: effort %q is unavailable for %s", effort, req.Model)
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
 		addBeta(BetaCompaction)
@@ -222,18 +217,31 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, []string, error
 	if tc := buildAnthropicToolChoice(req.ToolChoice); tc != nil {
 		out["tool_choice"] = tc
 	}
-	if thinkingBudget > 0 {
+	output := map[string]any{}
+	switch {
+	case spec.AdaptiveThinking && effort != "":
+		out["thinking"] = map[string]string{"type": "adaptive"}
+		output["effort"] = effort
+	case !spec.AdaptiveThinking && maxTokens > 1024 && mapThinkingBudget(effort) > 0:
+		addBeta(BetaInterleavedThink)
 		out["thinking"] = map[string]any{
 			"type":          "enabled",
-			"budget_tokens": thinkingBudget,
+			"budget_tokens": min(mapThinkingBudget(effort), maxTokens-1),
 		}
-	} else {
+	case !spec.AdaptiveThinking:
 		if req.Temperature != nil {
 			out["temperature"] = *req.Temperature
 		}
 		if req.TopP != nil {
 			out["top_p"] = *req.TopP
 		}
+	}
+	if spec.SupportsTaskBudget && req.TaskBudgetTokens >= 20_000 {
+		addBeta("task-budgets-2026-03-13")
+		output["task_budget"] = map[string]any{"type": "tokens", "total": req.TaskBudgetTokens}
+	}
+	if len(output) != 0 {
+		out["output_config"] = output
 	}
 	if req.Compaction != nil && req.Compaction.Enabled {
 		edit := map[string]any{
@@ -310,12 +318,8 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			return out, err
 		}
 	}
-	ownerCredential := credential
-	if req.AuthorizationScope != "" && c.cfg.RelayMode {
-		ownerCredential = ""
-	}
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	owner := provider.ReplayScope(ownerCredential, c.cfg.AWS.AccessKeyID, string(headers))
+	owner := provider.ReplayScope(credential, c.cfg.AWS.AccessKeyID, string(headers))
 	route := provider.ReplayScope(endpoint, string(c.cfg.Mode), c.cfg.APIVersion)
 	scope := req.ReplayScope(c.ID(), WireFormat, route, owner)
 	wireReq := req
@@ -360,7 +364,9 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			}
 		case ModeBedrock:
 			httpReq.Header.Set("Accept", "application/vnd.amazon.eventstream")
-			auth.SignAWSV4(httpReq, body, c.cfg.AWS, "bedrock", c.nowFn())
+			if !c.cfg.RelayMode {
+				auth.SignAWSV4(httpReq, body, c.cfg.AWS, "bedrock", c.nowFn())
+			}
 		}
 		return provider.DoHTTP(c.httpClient, httpReq)
 	})

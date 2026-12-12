@@ -74,7 +74,7 @@ func (c *Client) sendOnce(ctx context.Context, r *wireRequest) (*http.Response, 
 		resp.Body.Close()
 		return nil, err
 	}
-	if c.owner(r.creds, "") != c.owner(next, "") {
+	if c.owner(r.creds) != c.owner(next) {
 		// The serialized history was authorized for the original owner.
 		r.state.Clear()
 		return resp, nil

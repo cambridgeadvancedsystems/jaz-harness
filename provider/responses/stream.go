@@ -28,6 +28,8 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		model          = fallbackModel
 		usage          schema.Usage
 		stopReason     = "completed"
+		refused        bool
+		toolActivity   bool
 		rawItems       []json.RawMessage
 		indexedItems   []streamOutputItem
 		respCitations  []schema.Citation
@@ -90,9 +92,12 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			ItemID       string          `json:"item_id"`
 			Item         json.RawMessage `json:"item"`
 			Response     *struct {
-				ID        string            `json:"id"`
-				Model     string            `json:"model"`
-				Status    string            `json:"status"`
+				ID                string `json:"id"`
+				Model             string `json:"model"`
+				Status            string `json:"status"`
+				IncompleteDetails struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 				Output    []json.RawMessage `json:"output"`
 				Citations []json.RawMessage `json:"citations"`
 				Usage     *UsagePayload     `json:"usage"`
@@ -129,6 +134,8 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		}
 
 		switch evType {
+		case "response.refusal.delta", "response.refusal.done":
+			refused = true
 		case "response.output_text.delta":
 			assistant.delta(ev.ItemID, ev.ContentIndex, ev.Delta)
 		case "response.reasoning_summary_text.delta":
@@ -176,7 +183,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			if len(ev.Item) > 0 {
 				assistant.complete(ev.Item)
 				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, ev.Item)
-				_, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
+				decoded, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
+				if hostedDone != nil || (len(decoded) > 0 && decoded[0].Type == schema.BlockToolCall) {
+					toolActivity = true
+				}
 				if emit != nil && hostedDone != nil {
 					emit(provider.StreamChunk{
 						Kind:   provider.DeltaHostedToolComplete,
@@ -191,6 +201,9 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			if ev.Response != nil {
 				if evType == "response.completed" && ev.Response.Status != "" {
 					stopReason = ev.Response.Status
+				}
+				if stopReason == "incomplete" && !toolActivity && ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
+					stopReason = "max_output_tokens"
 				}
 				rawItems = ev.Response.Output
 				for _, item := range rawItems {
@@ -233,9 +246,23 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		if isCompactionItemType(RawItemType(item)) && !HasOpaqueCompaction(item) {
 			return result, errors.New("responses stream returned an empty encrypted compaction item")
 		}
+		if RawItemType(item) == "message" {
+			var m struct {
+				Content []struct{ Type string }
+			}
+			if err := json.Unmarshal(item, &m); err != nil {
+				return result, err
+			}
+			for _, part := range m.Content {
+				refused = refused || part.Type == "refusal"
+			}
+		}
 		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
 		decoded, _ := decodeOutputItemWithActivity(rawItems[i], isHosted)
 		result.Blocks = append(result.Blocks, decoded...)
+	}
+	if refused {
+		result.StopReason = "refusal"
 	}
 	mergeCitationsIntoLastTextBlock(result.Blocks, respCitations)
 	result.Native = &schema.NativeEnvelope{

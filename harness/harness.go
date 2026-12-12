@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,13 +32,18 @@ type Config struct {
 }
 
 type TurnRequest struct {
-	Policy                *provider.StablePolicy
-	Manifest              *provider.ToolManifest
-	Context               []TurnContext
+	Policy           *provider.StablePolicy
+	Manifest         *provider.ToolManifest
+	Context          []TurnContext
+	CredentialScope  string
+	TaskBudgetTokens int
+	// Checkpoint saves the frozen turn before sampling and at complete round boundaries.
+	Checkpoint            func(context.Context, TurnContinuation) error
 	AuthorizationScope    string           // current host authorization; supply scoped context in Context
 	ReplayTranscript      TranscriptReplay `json:"-"`
 	DiagnosticKey         []byte
 	ThreadID              string
+	InputID               string // idempotency key for hosts that retry durable input
 	Prompt                string
 	Images                []schema.ImageSource
 	Provider              string // optional per-turn override (supports mid-thread switching!)
@@ -63,12 +69,13 @@ type TurnRequest struct {
 // TurnContinuation carries model-loop counters that cannot be recovered
 // from history alone, such as the input-token reset after compaction.
 type TurnContinuation struct {
-	Binding           string // identifies the same epoch, provider, model, and authorization scope
-	Prefix            *provider.PromptPrefix
-	RequestSequence   int
-	RoutingCheckpoint []byte `json:"-"` // sensitive; persist separately in protected storage
-	Steps             int
-	LastInputTokens   int64
+	Binding             string // identifies the same epoch, provider, model, and authorization scope
+	Prefix              *provider.PromptPrefix
+	RequestSequence     int
+	RoutingCheckpoint   []byte `json:"-"` // sensitive; persist separately in protected storage
+	Steps               int
+	LastInputTokens     int64
+	OutputContinuations int
 }
 
 type TurnResult struct {
@@ -247,6 +254,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 	}
 
 	if req.Resume == nil {
+		prefix.Compaction = e.buildProviderCompaction(th.Provider, modelSpec)
 		th.TurnEpoch++
 		th.Status = "running"
 		if err := e.store.UpdateThread(ctx, th); err != nil {
@@ -259,23 +267,30 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		})
 	}
 	epoch := th.TurnEpoch
-	binding := provider.ReplayScope("resume/v1", th.ID, strconv.FormatInt(epoch, 10), th.Provider, p.WireFormat(), th.Model, req.AuthorizationScope)
-	if req.Resume != nil && req.Resume.Binding != "" && req.Resume.Binding != binding {
+	wire, err := json.Marshal(prefix)
+	if err != nil {
+		return TurnResult{}, err
+	}
+	binding := provider.ReplayScope("resume/v2", th.ID, strconv.FormatInt(epoch, 10), th.Provider, p.WireFormat(), th.Model,
+		th.ReasoningEffort, req.AuthorizationScope, req.CredentialScope, string(wire),
+		strconv.Itoa(req.MaxOutputTokens), strconv.Itoa(req.TaskBudgetTokens), req.CachedContent)
+	if req.Resume != nil && (req.Resume.Binding != binding || req.Resume.Prefix == nil) {
 		return TurnResult{}, fmt.Errorf("turn continuation does not match the current epoch, model, or authorization scope")
 	}
 
-	provCompaction := e.buildProviderCompaction(th.Provider, modelSpec)
 	routeState := provider.NewTurnState(th.ID, epoch)
 	meter := turnMeter{engine: e, thread: th, spec: modelSpec, diagnostics: provider.Diagnostics{Key: req.DiagnosticKey, TurnEpoch: epoch}}
 
 	var (
-		lastInputTokens int64
-		assistantText   assistantStream
-		compacted       bool
-		steps           int
-		previousSteps   int
+		lastInputTokens     int64
+		assistantText       assistantStream
+		compacted           bool
+		steps               int
+		previousSteps       int
+		outputContinuations int
 	)
 	if req.Resume != nil {
+		outputContinuations = req.Resume.OutputContinuations
 		lastInputTokens = req.Resume.LastInputTokens
 		previousSteps = req.Resume.Steps
 		meter.diagnostics.Sequence = max(req.Resume.RequestSequence, previousSteps)
@@ -333,6 +348,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		return finishErr(err)
 	}
 	if input := e.turnInput(req); len(input.Blocks) > 0 || input.TurnContext != "" {
+		if req.InputID != "" {
+			input.ID = req.InputID + "_" + journal.scope
+		}
 		if err := journal.append(runCtx, input); err != nil {
 			return finishErr(err)
 		}
@@ -374,6 +392,16 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		if err := runCtx.Err(); err != nil {
 			return finishErr(err)
 		}
+		checkpoint := TurnContinuation{
+			Steps: previousSteps + steps, Binding: binding, LastInputTokens: lastInputTokens,
+			Prefix: &prefix, RoutingCheckpoint: routeState.MarshalCheckpoint(),
+			RequestSequence: meter.diagnostics.Sequence, OutputContinuations: outputContinuations,
+		}
+		if req.Checkpoint != nil && (steps > 0 || req.Resume == nil) {
+			if err := req.Checkpoint(runCtx, checkpoint); err != nil {
+				return finishErr(fmt.Errorf("checkpoint turn: %w", err))
+			}
+		}
 		if wantYield && active.closeSteeringIfEmpty() {
 			return TurnResult{
 				ThreadID:          th.ID,
@@ -384,14 +412,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 				RoutingCheckpoint: routeState.MarshalCheckpoint(),
 				Steps:             steps,
 				Compacted:         compacted,
-				Continuation: &TurnContinuation{
-					Steps:             previousSteps + steps,
-					Binding:           binding,
-					LastInputTokens:   lastInputTokens,
-					Prefix:            &prefix,
-					RoutingCheckpoint: routeState.MarshalCheckpoint(),
-					RequestSequence:   meter.diagnostics.Sequence,
-				},
+				Continuation:      &checkpoint,
 			}, nil
 		}
 		if steps > 0 {
@@ -414,7 +435,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		if e.cfg.AutoCompact && e.compactor.ShouldCompact(modelSpec, lastInputTokens, prefix.Policy.Instructions, visible) {
 			cp, did, cerr := meter.compact(runCtx, p, provider.CompactRequest{
 				Model: th.Model, Policy: prefix.Policy, Messages: visible, CacheKey: th.ID,
-				AuthorizationScope: req.AuthorizationScope,
+				AuthorizationScope: req.AuthorizationScope, CredentialScope: req.CredentialScope,
 			}, lastInputTokens, journal.compactedThrough())
 			if err := runCtx.Err(); err != nil {
 				return finishErr(err)
@@ -443,25 +464,24 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 		prevSeq := journal.lastSeq()
 
-		maxOut := req.MaxOutputTokens
-		if maxOut <= 0 {
-			maxOut = modelSpec.MaxOutputTokens
-		}
-
 		provReq := (provider.Request{
 			ThreadID: th.ID, Model: th.Model, Prefix: &prefix, Messages: visible,
-			ReasoningEffort: th.ReasoningEffort, MaxOutputTokens: maxOut,
+			ReasoningEffort: th.ReasoningEffort, MaxOutputTokens: modelSpec.OutputLimit(req.MaxOutputTokens), TaskBudgetTokens: req.TaskBudgetTokens,
 			CacheKey: th.ID, CachedContentName: req.CachedContent, EnableNativeCache: e.cfg.EnableNativeCache,
-			Compaction: provCompaction, AuthorizationScope: req.AuthorizationScope, TurnState: routeState,
+			Compaction: prefix.Compaction, AuthorizationScope: req.AuthorizationScope, CredentialScope: req.CredentialScope, TurnState: routeState,
 			PriorCacheThroughSeq: journal.priorSampledThrough(),
 		}).ResolvePrefix()
 
-		var replayBoundarySent bool
+		var replayBoundarySent, toolActivity bool
 		emit := func(ch provider.StreamChunk) {
 			if ch.Kind == provider.DeltaTextReplace && !req.AssistantPhases {
 				return
 			}
 			heartbeat("stream:" + string(ch.Kind))
+			switch ch.Kind {
+			case provider.DeltaToolCallStart, provider.DeltaToolCallArgs, provider.DeltaHostedToolStart, provider.DeltaHostedToolComplete:
+				toolActivity = true
+			}
 			if ch.Kind != provider.DeltaThinking || !ch.RawReasoning {
 				replayBoundarySent = false
 			}
@@ -508,7 +528,8 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			lastInputTokens = resp.ContextInputTokens
 		}
 		truncated := provider.IsTruncatedStopReason(resp.StopReason)
-		if truncated {
+		retryOutput := !toolActivity && outputContinuations == 0 && canContinueText(resp)
+		if truncated || resp.StopReason == "refusal" {
 			resp = partialAssistantResponse(resp)
 		}
 
@@ -519,6 +540,9 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		savedBlocks, savedNative, serverCompacted, err := e.persistServerCompaction(runCtx, th, journal, prevSeq, resp, visible)
 		if err != nil {
 			return finishErr(err)
+		}
+		if resp.StopReason == "compaction" && !serverCompacted {
+			return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
 		}
 		if serverCompacted {
 			compacted = true
@@ -538,6 +562,13 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			}
 		}
 
+		if retryOutput {
+			outputContinuations++
+			if err := journal.appendUser(runCtx, "Continue from the cutoff without repeating previous text."); err != nil {
+				return finishErr(err)
+			}
+			continue
+		}
 		if truncated {
 			return finishErr(fmt.Errorf("provider output was truncated (%s)", resp.StopReason))
 		}
@@ -580,9 +611,6 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 
 		switch strings.ToLower(strings.TrimSpace(resp.StopReason)) {
 		case "compaction":
-			if !serverCompacted {
-				return finishErr(fmt.Errorf("provider paused for compaction without returning a checkpoint"))
-			}
 			if err := journal.appendUser(runCtx, "Continue."); err != nil {
 				return finishErr(err)
 			}

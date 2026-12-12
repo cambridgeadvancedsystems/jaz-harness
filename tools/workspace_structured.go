@@ -55,8 +55,8 @@ func (w *WorkspaceToolset) registerStructured(reg *Registry, specs []workspaceTo
 	}
 }
 
-func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.WorkspaceRequest, showRules bool) (Result, error) {
-	ex, prefix, err := w.attach(ctx, showRules)
+func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.WorkspaceRequest, parent bool) (Result, error) {
+	ex, prefix, err := w.attach(ctx, parent)
 	if err != nil {
 		return Result{}, err
 	}
@@ -69,7 +69,7 @@ func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.Workspa
 
 	// Preserve edit_file's existing absolute path input for workspace files.
 	// Scoped tools and multi-file patches always take relative paths.
-	if showRules && p.Operation == executor.WorkspaceEdit {
+	if parent && p.Operation == executor.WorkspaceEdit {
 		p.Path, err = executor.RelativeWorkspacePath(ex.WorkspaceDir(), p.Path)
 		if err != nil {
 			return Result{}, err
@@ -79,6 +79,11 @@ func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.Workspa
 	advanced, ok := ex.(executor.WorkspaceExecutor)
 	if !ok {
 		return Result{}, errors.New("executor does not support rooted workspace operations")
+	}
+	if !parent && w.AuthorizeChildWrite != nil && (p.Operation == executor.WorkspaceEdit || p.Operation == executor.WorkspacePatch) {
+		if err := w.AuthorizeChildWrite(ctx, ex, p.Scope); err != nil {
+			return Result{}, err
+		}
 	}
 	res, err := advanced.RunWorkspace(ctx, p)
 	if err != nil {
@@ -114,6 +119,7 @@ func (r *Registry) ChildWorkspace(scope string, writable bool) *Registry {
 		workspace.registerStructured(child, inspectionTools, scope, r)
 		workspace.registerStructured(child, searchTools, scope, r)
 		if writable {
+			workspace.AuthorizeChildWrite = parent.AuthorizeChildWrite
 			workspace.registerStructured(child, editTools, scope, r)
 		}
 	}

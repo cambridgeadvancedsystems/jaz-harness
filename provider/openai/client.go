@@ -106,7 +106,7 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 		payload["prompt_cache_key"] = req.CacheKey
 	}
 	if req.MaxOutputTokens > 0 && !c.isCodexRoute() {
-		payload["max_output_tokens"] = req.MaxOutputTokens
+		payload["max_output_tokens"] = schema.LookupModel(c.ID(), req.Model).OutputLimit(req.MaxOutputTokens)
 	}
 	if req.Temperature != nil && req.ReasoningEffort == "" {
 		payload["temperature"] = *req.Temperature
@@ -147,16 +147,12 @@ func (c *Client) credentials(ctx context.Context) (auth.CodexCredentials, error)
 	return auth.CodexCredentials{AccessToken: c.cfg.APIKey}, nil
 }
 
-func (c *Client) owner(creds auth.CodexCredentials, scope string) string {
+func (c *Client) owner(creds auth.CodexCredentials) string {
 	if c.isCodexOAuth() && (creds.AccountID != "" || creds.Subject != "") {
 		return provider.ReplayScope(creds.AccountID, creds.Subject)
 	}
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
-	credential := creds.AccessToken
-	if c.cfg.RelayMode && scope != "" {
-		credential = ""
-	}
-	return provider.ReplayScope(credential, string(headers))
+	return provider.ReplayScope(creds.AccessToken, string(headers))
 }
 
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
@@ -164,7 +160,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if err != nil {
 		return out, err
 	}
-	scope := req.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds, req.AuthorizationScope))
+	scope := req.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds))
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
 	body, err := c.buildRequestBody(wireReq, true)
@@ -230,11 +226,11 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out 
 	}
 	measure := provider.Request{
 		ThreadID: req.CacheKey, CacheKey: req.CacheKey, Model: req.Model,
-		AuthorizationScope: req.AuthorizationScope, Diagnostics: req.Diagnostics,
+		AuthorizationScope: req.AuthorizationScope, CredentialScope: req.CredentialScope, Diagnostics: req.Diagnostics,
 		Messages: req.Messages,
 	}
 	measure.Diagnostics.Kind = "remote_compaction"
-	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds, req.AuthorizationScope))
+	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds))
 	inputItems := responses.BuildInputItemsWithDialect(provider.ScopeHistory(req.Messages, scope), c.dialect())
 	if c.isCodexRoute() {
 		inputItems = stripConfigurationUpdateItems(inputItems)
@@ -326,20 +322,12 @@ func stripConfigurationUpdateItems(items []any) []any {
 	return out
 }
 
-// FixedReasoningEfforts returns the known fixed-effort contract for a model.
-func FixedReasoningEfforts(model string) []string {
-	if schema.NormalizeModelSlug(model) == schema.OpenAIAstra63Model {
-		return []string{"low", "medium", "high", "xhigh", "max"}
-	}
-	return nil
-}
-
 func normalizeEffort(model, effort string) (string, error) {
 	effort = strings.ToLower(strings.TrimSpace(effort))
 	if effort == "" || effort == "none" {
 		return "", nil
 	}
-	if allowed := FixedReasoningEfforts(model); len(allowed) != 0 {
+	if allowed := schema.LookupModel("openai", model).ReasoningEfforts; len(allowed) != 0 {
 		if !slices.Contains(allowed, effort) {
 			return "", fmt.Errorf("openai: reasoning effort %q is unavailable for %s", effort, model)
 		}

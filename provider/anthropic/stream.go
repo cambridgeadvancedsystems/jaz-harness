@@ -27,19 +27,19 @@ func readAnthropicSSE(r io.Reader, onEvent func([]byte) error) error {
 }
 
 type blockAcc struct {
-	blockType      string
-	id             string
-	name           string
-	initialInput   string
-	textBuf        strings.Builder
-	thinkingBuf    strings.Builder
-	sigBuf         strings.Builder
-	inputBuf       strings.Builder
-	compactionBuf  strings.Builder
-	compactionNull bool
-	redactedData   string
-	rawServer      json.RawMessage
-	citations      []schema.Citation
+	blockType     string
+	id            string
+	name          string
+	initialInput  string
+	textBuf       strings.Builder
+	thinkingBuf   strings.Builder
+	sigBuf        strings.Builder
+	inputBuf      strings.Builder
+	compactionBuf strings.Builder
+	closed        bool
+	redactedData  string
+	rawServer     json.RawMessage
+	citations     []schema.Citation
 }
 
 type anthropicStreamAcc struct {
@@ -110,6 +110,10 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 		}
 	case "message_stop":
 		a.done = true
+	case "content_block_stop":
+		if blk := a.blocks[ev.Index]; blk != nil {
+			blk.closed = true
+		}
 	case "content_block_start":
 		var cb struct {
 			Type      string          `json:"type"`
@@ -164,15 +168,11 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 			blk.sigBuf.WriteString(cb.Signature)
 		}
 		if cb.Type == "compaction" && len(cb.Content) > 0 {
-			trimmed := strings.TrimSpace(string(cb.Content))
-			if trimmed == "null" {
-				blk.compactionNull = true
-			} else {
-				var s string
-				if json.Unmarshal(cb.Content, &s) == nil && s != "" {
-					blk.compactionBuf.WriteString(s)
-				}
+			var summary string
+			if err := json.Unmarshal(cb.Content, &summary); err != nil {
+				return errors.New("invalid compaction content")
 			}
+			blk.compactionBuf.WriteString(summary)
 		}
 		switch cb.Type {
 		case "web_search_tool_result", "web_fetch_tool_result", "tool_search_tool_result", "tool_reference":
@@ -209,8 +209,10 @@ func (a *anthropicStreamAcc) handleJSONEvent(raw []byte) error {
 		case "signature_delta":
 			blk.sigBuf.WriteString(ev.Delta.Signature)
 		case "compaction_delta":
+			if blk.closed || blk.blockType != "compaction" {
+				return errors.New("unexpected compaction delta")
+			}
 			if ev.Delta.Content != "" {
-				blk.compactionNull = false
 				blk.compactionBuf.WriteString(ev.Delta.Content)
 				if a.emit != nil {
 					a.emit(provider.StreamChunk{Kind: provider.DeltaCompaction, Text: ev.Delta.Content})
@@ -261,13 +263,14 @@ func (a *anthropicStreamAcc) finish() provider.Response {
 		switch blk.blockType {
 		case "compaction":
 			content := blk.compactionBuf.String()
-			var nativeContent any = content
-			if content == "" && blk.compactionNull {
-				nativeContent = nil
+			// A null start is normal before deltas, but a null final block
+			// means the service failed to compact. Never journal it.
+			if !blk.closed || !a.done || strings.TrimSpace(content) == "" {
+				continue
 			}
 			nativeMap := map[string]any{
 				"type":    "compaction",
-				"content": nativeContent,
+				"content": content,
 			}
 			raw, _ := json.Marshal(nativeMap)
 			rawNative = append(rawNative, raw)

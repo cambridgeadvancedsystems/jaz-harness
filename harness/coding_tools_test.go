@@ -31,6 +31,8 @@ func TestPlanUpdatesUseChecklistEventAndModelOrder(t *testing.T) {
 		{Blocks: []schema.ContentBlock{
 			modelTool("one", "update_plan", `{"explanation":"Starting","plan":[{"step":"Read the inputs","status":"in_progress"}]}`),
 			modelTool("bad", "update_plan", `{"plan":[{"step":"- list","status":"pending"}]}`),
+			modelTool("tab", "update_plan", `{"plan":[{"step":"1)\tlist","status":"pending"}]}`),
+			modelTool("blank", "update_plan", `{"plan":[{"step":"line\u2028break","status":"pending"}]}`),
 			modelTool("two", "call_tool", `{"name":"update_plan","arguments":{"plan":[{"step":"Read the inputs","status":"completed"}]}}`),
 		}},
 		{Blocks: []schema.ContentBlock{modelText("Done")}},
@@ -98,7 +100,8 @@ func TestSubagentScopeIsolationAndSharedStepBudget(t *testing.T) {
 				{Blocks: []schema.ContentBlock{modelText("Parent report")}, Usage: schema.Usage{OutputTokens: 2}},
 			}}
 			e, th := codingEngine(t, p, reg, 4)
-			req := harness.TurnRequest{ThreadID: th.ID, Prompt: "Parent-only transcript", MaxOutputTokens: 768}
+			req := harness.TurnRequest{ThreadID: th.ID, Prompt: "Parent-only transcript", MaxOutputTokens: 768,
+				Policy: &provider.StablePolicy{Revision: "test", Instructions: "Parent-only policy"}}
 			if writable {
 				req.SubagentWritablePaths = []string{"pkg"}
 			}
@@ -109,6 +112,10 @@ func TestSubagentScopeIsolationAndSharedStepBudget(t *testing.T) {
 			child := p.calls[1]
 			if child.ThreadID == th.ID || child.CacheKey == p.calls[0].CacheKey || child.MaxOutputTokens != 768 || len(child.Messages) != 1 || child.Messages[0].Blocks[0].Text != "Inspect this directory" {
 				t.Fatalf("child request not isolated: %+v", child)
+			}
+			if strings.Contains(child.SystemPrompt, "Parent-only") || !strings.Contains(child.SystemPrompt, "read_file") ||
+				strings.Contains(child.SystemPrompt, "edit_file") != writable || strings.Contains(child.SystemPrompt, "exec_command") {
+				t.Fatalf("child policy does not match granted tools: %q", child.SystemPrompt)
 			}
 			toolResults := p.calls[2].Messages[2].Blocks
 			if toolResults[0].Output != "original" && !writable {

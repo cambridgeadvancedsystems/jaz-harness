@@ -214,10 +214,13 @@ func TestVertexInterruptedSyntheticTailSurvivesSteer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "first"}); err != nil {
+	var resume *harness.TurnContinuation
+	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "first", Checkpoint: func(_ context.Context, cp harness.TurnContinuation) error {
+		resume = &cp
+		return nil
+	}}); err != nil {
 		t.Fatal(err)
 	}
-	resume := &harness.TurnContinuation{Steps: 1}
 	if _, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Resume: resume}); err == nil {
 		t.Fatal("expected interrupted synthetic continuation")
 	}
