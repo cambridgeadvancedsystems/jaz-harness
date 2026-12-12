@@ -185,17 +185,24 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if sessionKey == "" {
 		sessionKey = req.CacheKey
 	}
-	resp, err := c.send(ctx, c.cfg.BaseURL+"/responses", body, "application/json", "text/event-stream", sessionKey, creds, req.TurnState, scope)
-	if err != nil {
-		return out, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return out, c.apiError(resp)
-	}
 	dialect := c.dialect()
 	dialect.CallNamespace = provider.CallNamespace(scope, body)
-	out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
+	for attempt := range 2 {
+		resp, sendErr := c.send(ctx, c.cfg.BaseURL+"/responses", body, "application/json", "text/event-stream", sessionKey, creds, req.TurnState, scope)
+		if sendErr != nil {
+			return provider.Response{}, sendErr
+		}
+		if resp.StatusCode >= 300 {
+			defer resp.Body.Close()
+			return provider.Response{}, c.apiError(resp)
+		}
+		out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
+		resp.Body.Close()
+		if attempt != 0 || !errors.Is(err, responses.ErrStreamBeforeOutput) || ctx.Err() != nil || strings.EqualFold(resp.Header.Get("x-should-retry"), "false") {
+			break
+		}
+		provider.FinishRequest(ctx, out.Usage, out.ID, err)
+	}
 	if out.Native != nil {
 		out.Native.ReplayScope = scope
 	}

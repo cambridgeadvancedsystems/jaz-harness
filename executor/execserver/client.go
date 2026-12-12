@@ -170,6 +170,11 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Done closes when the WebSocket reader exits, including remote disconnects.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
+
 // Close shuts down the WebSocket connection and waits for the reader loop to exit.
 func (c *Client) Close() error {
 	var closeErr error

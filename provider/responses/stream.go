@@ -11,6 +11,11 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
 
+// ErrStreamBeforeOutput identifies disconnects before any output or tool activity.
+var ErrStreamBeforeOutput = errors.New("responses stream ended before output")
+
+var errTerminalResponse = errors.New("terminal response")
+
 type hostedActivity struct {
 	callID string
 	name   string
@@ -26,7 +31,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		rawItems       []json.RawMessage
 		indexedItems   []streamOutputItem
 		respCitations  []schema.Citation
-		sawDone        bool
+		started        bool
 		eventName      string
 		startedHosted  = map[string]bool{}
 		assistant      = assistantItems{emit: emit}
@@ -97,6 +102,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			} `json:"response"`
 		}
 		if json.Unmarshal([]byte(data), &ev) != nil {
+			started = true
 			return nil
 		}
 		evType := ev.Type
@@ -104,12 +110,18 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			evType = eventName
 		}
 
+		if evType != "response.created" && evType != "response.in_progress" {
+			started = true
+		}
 		if ev.Response != nil {
 			if ev.Response.ID != "" {
 				respID = ev.Response.ID
 			}
 			if ev.Response.Model != "" {
 				model = ev.Response.Model
+			}
+			if len(ev.Response.Output) != 0 || ev.Response.Usage != nil {
+				started = true
 			}
 			if ev.Response.Usage != nil {
 				ev.Response.Usage.ApplyTo(&usage)
@@ -173,7 +185,6 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				}
 			}
 		case "response.completed", "response.incomplete":
-			sawDone = true
 			if evType == "response.incomplete" {
 				stopReason = "incomplete"
 			}
@@ -187,6 +198,7 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				}
 				respCitations = parseTopLevelCitations(ev.Response.Citations)
 			}
+			return errTerminalResponse
 		case "response.failed", "error":
 			msg := d.ProviderID + " response failed"
 			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
@@ -197,10 +209,14 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 		return nil
 	})
 	result := provider.Response{ID: respID, Model: model, Usage: usage, StopReason: stopReason}
-	if err != nil {
+	switch {
+	case err == errTerminalResponse:
+		// The terminal event owns the result, even if the transport later fails.
+	case !started && (err == nil || errors.Is(err, io.ErrUnexpectedEOF)):
+		return result, ErrStreamBeforeOutput
+	case err != nil:
 		return result, err
-	}
-	if !sawDone {
+	default:
 		return result, errors.New(d.ProviderID + " stream ended before response.completed")
 	}
 
