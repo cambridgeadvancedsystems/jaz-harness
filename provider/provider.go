@@ -237,6 +237,11 @@ func DecodeToolArgsObject(raw []byte) map[string]any {
 	return map[string]any{}
 }
 
+// RetryDisabled reports an explicit upstream refusal to retry the request.
+func RetryDisabled(h http.Header) bool {
+	return strings.EqualFold(strings.TrimSpace(h.Get("x-should-retry")), "false")
+}
+
 // DoWithRetry executes an HTTP request builder with bounded exponential backoff
 // on transient 429/529/5xx errors while respecting Retry-After, x-should-retry,
 // and context cancellation.
@@ -249,7 +254,7 @@ func DoWithRetry(ctx context.Context, maxAttempts int, fn func(attempt int) (*ht
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		resp, err := fn(attempt)
 		if err == nil {
-			if strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-should-retry")), "false") {
+			if RetryDisabled(resp.Header) {
 				return resp, nil
 			}
 			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != 529 && resp.StatusCode < 500 {

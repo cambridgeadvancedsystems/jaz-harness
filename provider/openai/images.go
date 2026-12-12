@@ -77,7 +77,13 @@ func (c *Client) GenerateImage(ctx context.Context, req provider.ImageGeneration
 		return provider.ImageGenerationResponse{}, err
 	}
 
-	resp, err := c.doAuthenticatedWithContentType(ctx, endpoint, body, contentType, "application/json", "")
+	creds, err := c.credentials(ctx)
+	if err != nil {
+		return provider.ImageGenerationResponse{}, err
+	}
+	resp, err := c.send(ctx, &wireRequest{
+		endpoint: endpoint, body: body, contentType: contentType, accept: "application/json", creds: creds,
+	})
 	if err != nil {
 		return provider.ImageGenerationResponse{}, err
 	}

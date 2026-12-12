@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"path"
 	"strings"
@@ -206,10 +207,10 @@ func (c *Client) readLoop() {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
 			c.pendingMu.Lock()
-			for k, ch := range c.pending {
+			for _, ch := range c.pending {
 				close(ch)
-				delete(c.pending, k)
 			}
+			c.pending = nil
 			c.pendingMu.Unlock()
 			return
 		}
@@ -327,44 +328,41 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	key := string(idRaw)
 	ch := make(chan rpcFrame, 1)
 
-	c.pendingMu.Lock()
-	c.pending[key] = ch
-	c.pendingMu.Unlock()
-
 	paramsRaw, err := json.Marshal(params)
 	if err != nil {
+		return err
+	}
+	c.pendingMu.Lock()
+	if c.pending == nil {
+		c.pendingMu.Unlock()
+		return net.ErrClosed
+	}
+	c.pending[key] = ch
+	c.pendingMu.Unlock()
+	defer func() {
 		c.pendingMu.Lock()
 		delete(c.pending, key)
 		c.pendingMu.Unlock()
-		return err
-	}
+	}()
+
 	if err := c.sendFrame(rpcFrame{
 		ID:     idRaw,
 		Method: method,
 		Params: paramsRaw,
 	}); err != nil {
-		c.pendingMu.Lock()
-		delete(c.pending, key)
-		c.pendingMu.Unlock()
 		return err
 	}
 
 	select {
 	case <-ctx.Done():
-		c.pendingMu.Lock()
-		delete(c.pending, key)
-		c.pendingMu.Unlock()
 		if method == MethodWorkspace {
 			go func() {
 				_ = c.sendFrame(rpcFrame{Method: NotifyCancelWorkspace, Params: idRaw})
 			}()
 		}
 		return ctx.Err()
-	case <-c.done:
-		c.pendingMu.Lock()
-		delete(c.pending, key)
-		c.pendingMu.Unlock()
-		return errors.New("jaz-exec-server closed before response")
+	// The reader closes only unanswered requests. An already queued reply
+	// must win even when the peer disconnects immediately after sending it.
 	case resp, ok := <-ch:
 		if !ok {
 			return errors.New("jaz-exec-server closed before response")

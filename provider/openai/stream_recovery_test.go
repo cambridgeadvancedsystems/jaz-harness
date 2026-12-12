@@ -2,14 +2,18 @@ package openai
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
 	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
@@ -39,7 +43,7 @@ func TestResponsesInterruptedStream(t *testing.T) {
 					t.Error(err)
 				}
 				payloads <- body
-				if count.Add(1) == 1 || tc.name == "exhausted" {
+				if count.Add(1) == 1 || !tc.success {
 					w.Header().Set(turnStateHeaderKey, "route")
 					if tc.noRetry {
 						w.Header().Set("x-should-retry", "false")
@@ -73,5 +77,56 @@ func TestResponsesInterruptedStream(t *testing.T) {
 				t.Fatal("retry changed body or misreported attempts")
 			}
 		})
+	}
+}
+
+func TestStreamRetryKeepsRefreshedCredentials(t *testing.T) {
+	original := fakeCodexJWT("owner", "old")
+	fresh := fakeCodexJWT("owner", "fresh")
+	path := filepath.Join(t.TempDir(), "auth.json")
+	writeCodexAuth(t, path, original)
+	var requests, refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			refreshes.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": fresh, "refresh_token": "new"})
+			return
+		}
+		n := requests.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+fresh {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if n == 2 {
+			w.Header().Set("Content-Length", "100")
+			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+			return
+		}
+		fmt.Fprint(w, codexDone)
+	}))
+	defer server.Close()
+	manager := auth.NewCodexOAuthManager(auth.CodexOAuthConfig{AuthPath: path, Issuer: server.URL, HTTPClient: server.Client()})
+	c := New(Config{BaseURL: server.URL, CodexOAuth: manager, HTTPClient: server.Client()})
+	out, err := c.Stream(t.Context(), provider.Request{Model: DefaultModel}, nil)
+	if err != nil || refreshes.Load() != 1 || requests.Load() != 3 || len(out.Requests) != 3 {
+		t.Fatalf("refreshes=%d requests=%d attempts=%d err=%v", refreshes.Load(), requests.Load(), len(out.Requests), err)
+	}
+}
+
+func TestInterruptedStreamDoesNotRestartHTTPRetries(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) > 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := New(Config{BaseURL: server.URL})
+	got, err := client.Stream(t.Context(), provider.Request{Model: DefaultModel}, nil)
+	var apiErr *provider.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable || attempts.Load() != 2 || len(got.Requests) != 2 {
+		t.Fatalf("attempts=%d trace=%d err=%v", attempts.Load(), len(got.Requests), err)
 	}
 }

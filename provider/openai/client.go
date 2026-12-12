@@ -159,14 +159,6 @@ func (c *Client) owner(creds auth.CodexCredentials, scope string) string {
 	return provider.ReplayScope(credential, string(headers))
 }
 
-func (c *Client) doAuthenticatedWithContentType(ctx context.Context, endpoint string, body []byte, contentType, accept, sessionKey string) (*http.Response, error) {
-	creds, err := c.credentials(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return c.send(ctx, endpoint, body, contentType, accept, sessionKey, creds, nil, "")
-}
-
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.StreamCallback) (out provider.Response, err error) {
 	creds, err := c.credentials(ctx)
 	if err != nil {
@@ -187,26 +179,36 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	}
 	dialect := c.dialect()
 	dialect.CallNamespace = provider.CallNamespace(scope, body)
-	for attempt := range 2 {
-		resp, sendErr := c.send(ctx, c.cfg.BaseURL+"/responses", body, "application/json", "text/event-stream", sessionKey, creds, req.TurnState, scope)
-		if sendErr != nil {
-			return provider.Response{}, sendErr
-		}
-		if resp.StatusCode >= 300 {
-			defer resp.Body.Close()
-			return provider.Response{}, c.apiError(resp)
-		}
-		out, err = responses.ParseSSE(resp.Body, dialect, req.Model, emit)
-		resp.Body.Close()
-		if attempt != 0 || !errors.Is(err, responses.ErrStreamBeforeOutput) || ctx.Err() != nil || strings.EqualFold(resp.Header.Get("x-should-retry"), "false") {
-			break
-		}
+	wire := wireRequest{
+		endpoint: c.cfg.BaseURL + "/responses", body: body, contentType: "application/json", accept: "text/event-stream",
+		sessionKey: sessionKey, scope: scope, state: req.TurnState, creds: creds,
+	}
+	resp, err := c.send(ctx, &wire)
+	if err != nil {
+		return out, err
+	}
+	out, err = c.parseStream(resp, dialect, req.Model, emit)
+	if errors.Is(err, responses.ErrStreamBeforeOutput) && ctx.Err() == nil && !provider.RetryDisabled(resp.Header) {
+		// Restart once without resetting the transport or OAuth retry budget.
 		provider.FinishRequest(ctx, out.Usage, out.ID, err)
+		resp, err = c.sendOnce(ctx, &wire)
+		if err != nil {
+			return provider.Response{}, err
+		}
+		out, err = c.parseStream(resp, dialect, req.Model, emit)
 	}
 	if out.Native != nil {
 		out.Native.ReplayScope = scope
 	}
 	return out, err
+}
+
+func (c *Client) parseStream(resp *http.Response, dialect responses.Dialect, model string, emit provider.StreamCallback) (provider.Response, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return provider.Response{}, c.apiError(resp)
+	}
+	return responses.ParseSSE(resp.Body, dialect, model, emit)
 }
 
 var responsesPrefix = provider.WirePrefix{
@@ -255,7 +257,10 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out 
 	}
 	ctx = provider.TraceRequest(ctx, measure, c.ID(), scope, body, responsesPrefix)
 	defer func() { out.Requests = provider.FinishRequest(ctx, out.Usage, "", err) }()
-	resp, err := c.send(ctx, c.cfg.BaseURL+"/responses/compact", body, "application/json", "application/json", req.CacheKey, creds, nil, scope)
+	resp, err := c.send(ctx, &wireRequest{
+		endpoint: c.cfg.BaseURL + "/responses/compact", body: body, contentType: "application/json", accept: "application/json",
+		sessionKey: req.CacheKey, scope: scope, creds: creds,
+	})
 	if err != nil {
 		return provider.CompactResponse{}, err
 	}

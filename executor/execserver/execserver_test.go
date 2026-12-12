@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -627,5 +628,25 @@ func TestProcessStreamingStdinReadTerminateAndDisconnectCleanup(t *testing.T) {
 	}
 	if got := srv.ActiveProcesses(); got != 0 {
 		t.Fatalf("ActiveProcesses = %d after disconnect, want 0", got)
+	}
+}
+
+func TestClosedExecutorRejectsNewCalls(t *testing.T) {
+	srv, _, url := startTestServer(t, execserver.Config{WorkspaceDir: t.TempDir(), AllowUnauthenticated: true})
+	cli, err := execserver.Dial(t.Context(), url, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cli.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not report disconnect")
+	}
+	if err := cli.Ping(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ping on closed connection = %v", err)
 	}
 }
