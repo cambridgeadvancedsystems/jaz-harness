@@ -21,21 +21,24 @@ func (m ModelSpec) forRoute(route string) ModelSpec {
 		if m.Provider != "anthropic" {
 			break
 		}
-		m.SupportsNativeToolSearch = m.ID != "claude-opus-4-1" && route != "claude_oauth"
 		m.ReasoningEfforts = []string{"low", "medium", "high"}
 		switch m.ID {
-		case "claude-opus-4-1", "claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5":
+		case "claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5":
 			// Manual budgets only.
 		case "claude-sonnet-4-6":
 			m.AdaptiveThinking = true
 		case "claude-opus-4-6", "claude-sonnet-5":
 			m.AdaptiveThinking = true
 			m.ReasoningEfforts = append(m.ReasoningEfforts, "max")
-		default:
+		case "claude-opus-4-7", "claude-opus-4-8", "claude-fable-5", "claude-opus-5",
+			"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5":
 			m.AdaptiveThinking = true
 			m.SupportsTaskBudget = route == "anthropic"
 			m.ReasoningEfforts = append(m.ReasoningEfforts, "xhigh", "max")
+		default:
+			return m
 		}
+		m.SupportsNativeToolSearch = route != "claude_oauth"
 	case "gemini", "vertex", "vertex_gemini", "vertex_interactions", "antigravity_oauth":
 		if m.Provider == "gemini" {
 			m.ReasoningEfforts = []string{"low", "medium", "high"}

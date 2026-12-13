@@ -137,6 +137,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 		}), nil
 	case "meta", "llama":
 		return openaicompat.New(openaicompat.Config{
+			RelayMode:    cfg.RelayMode,
 			ProviderID:   "meta",
 			Flavor:       openaicompat.FlavorMeta,
 			BaseURL:      cfg.BaseURL,
@@ -146,6 +147,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 		}), nil
 	case "openrouter":
 		return openaicompat.New(openaicompat.Config{
+			RelayMode:    cfg.RelayMode,
 			ProviderID:   "openrouter",
 			Flavor:       openaicompat.FlavorOpenRouter,
 			BaseURL:      cfg.BaseURL,
@@ -158,6 +160,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 	case "bedrock_openai", "bedrock":
 		awsCopy := cfg.AWS
 		return openaicompat.New(openaicompat.Config{
+			RelayMode:    cfg.RelayMode,
 			ProviderID:   "bedrock_openai",
 			Flavor:       openaicompat.FlavorBedrock,
 			BaseURL:      cfg.BaseURL,
@@ -168,6 +171,7 @@ func New(cfg ProfileConfig) (provider.Provider, error) {
 		}), nil
 	case "openai_compat":
 		return openaicompat.New(openaicompat.Config{
+			RelayMode:    cfg.RelayMode,
 			ProviderID:   "openai_compat",
 			Flavor:       openaicompat.FlavorGeneric,
 			BaseURL:      cfg.BaseURL,

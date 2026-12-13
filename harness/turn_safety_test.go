@@ -88,13 +88,16 @@ func TestOutputContinuationIsBoundedAcrossHandoffs(t *testing.T) {
 	p := &scriptedProvider{id: "openai", responses: []provider.Response{limited, limited}}
 	e, th := codingEngine(t, p, nil, 0)
 	first, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "write", ShouldYield: func() bool { return true }})
-	if err != nil || first.Continuation == nil || first.Continuation.OutputContinuations != 1 {
+	if err != nil || first.Continuation == nil || !first.Continuation.OutputContinued {
 		t.Fatalf("did not checkpoint continuation: %+v %v", first, err)
 	}
 	for _, change := range []func(*harness.TurnRequest){
 		func(r *harness.TurnRequest) { r.CredentialScope = "other" },
 		func(r *harness.TurnRequest) { r.ReasoningEffort = "low" },
 		func(r *harness.TurnRequest) { r.Resume.Binding = "" },
+		func(r *harness.TurnRequest) { r.MaxOutputTokens = 1 },
+		func(r *harness.TurnRequest) { r.Resume.RequestSequence = 0 },
+		func(r *harness.TurnRequest) { r.Resume.LastInputTokens = -1 },
 		func(r *harness.TurnRequest) { r.Resume.Prefix = nil },
 		func(r *harness.TurnRequest) {
 			prefix := *r.Resume.Prefix

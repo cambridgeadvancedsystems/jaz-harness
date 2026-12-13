@@ -26,9 +26,6 @@ func (e *Engine) stablePolicy() provider.StablePolicy {
 }
 
 func (e *Engine) turnPrefix(th schema.Thread, req TurnRequest, p provider.Provider, spec schema.ModelSpec) (provider.PromptPrefix, error) {
-	if req.Resume != nil && req.Resume.Prefix != nil {
-		return *req.Resume.Prefix, nil
-	}
 	policy := e.stablePolicy()
 	if req.Policy != nil {
 		if strings.TrimSpace(req.Policy.Revision) == "" {

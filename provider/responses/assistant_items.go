@@ -1,7 +1,6 @@
 package responses
 
 import (
-	"encoding/json"
 	"maps"
 	"slices"
 	"strconv"
@@ -72,20 +71,8 @@ func (s assistantItems) delta(id string, index int, text string) {
 	s.emit(chunk)
 }
 
-func (s assistantItems) complete(raw json.RawMessage) {
-	if s.items == nil {
-		return
-	}
-	var wire struct {
-		Type    string `json:"type"`
-		ID      string `json:"id"`
-		Phase   string `json:"phase"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(raw, &wire) != nil || wire.Type != "message" || wire.ID == "" {
+func (s assistantItems) complete(wire outputItem) {
+	if s.items == nil || wire.Type != "message" || wire.ID == "" {
 		return
 	}
 	item := s.items[wire.ID]

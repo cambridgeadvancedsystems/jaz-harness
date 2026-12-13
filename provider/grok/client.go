@@ -114,7 +114,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	endpoint := c.cfg.BaseURL + "/responses"
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
 	owner := provider.ReplayScope(c.cfg.APIKey, string(headers))
-	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
+	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner, c.cfg.RelayMode)
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
 	body, err := c.buildRequestBody(wireReq)

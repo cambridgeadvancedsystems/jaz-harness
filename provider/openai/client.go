@@ -160,7 +160,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if err != nil {
 		return out, err
 	}
-	scope := req.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds))
+	scope := req.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds), c.cfg.RelayMode)
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
 	body, err := c.buildRequestBody(wireReq, true)
@@ -230,7 +230,7 @@ func (c *Client) Compact(ctx context.Context, req provider.CompactRequest) (out 
 		Messages: req.Messages,
 	}
 	measure.Diagnostics.Kind = "remote_compaction"
-	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds))
+	scope := measure.ReplayScope(c.ID(), WireFormat, c.cfg.BaseURL, c.owner(creds), c.cfg.RelayMode)
 	inputItems := responses.BuildInputItemsWithDialect(provider.ScopeHistory(req.Messages, scope), c.dialect())
 	if c.isCodexRoute() {
 		inputItems = stripConfigurationUpdateItems(inputItems)

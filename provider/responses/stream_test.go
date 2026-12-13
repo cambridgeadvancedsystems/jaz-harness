@@ -76,6 +76,9 @@ func TestIncompleteRequiresConfirmedOutputLimitWithoutRefusal(t *testing.T) {
 		{strings.Replace(limited, "max_output_tokens", "content_filter", 1), "incomplete"},
 		{refused, "refusal"},
 		{tool + "\n\n" + limited, "incomplete"},
+		{strings.Replace(tool, ".done", ".added", 1) + "\n\n" + limited, "incomplete"},
+		{"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n" + limited, "incomplete"},
+		{"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"refusal\"}]}}\n\n" + limited, "refusal"},
 	} {
 		resp, err := ParseSSE(strings.NewReader(test.stream+"\n\n"), Dialect{ProviderID: "openai"}, "", nil)
 		if err != nil || resp.StopReason != test.want {

@@ -158,9 +158,7 @@ func partialAssistantResponse(resp provider.Response) provider.Response {
 }
 
 func canContinueText(resp provider.Response) bool {
-	switch strings.ToLower(resp.StopReason) {
-	case "max_tokens", "max_output_tokens", "finish_reason_max_tokens", "length":
-	default:
+	if !provider.IsOutputLimit(resp.StopReason) {
 		return false
 	}
 	text := false

@@ -125,7 +125,7 @@ func TestClaudeFailedStreamAccountingAndReplayScope(t *testing.T) {
 		fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
 	}))
 	defer server.Close()
-	req := provider.Request{Model: DefaultModel, ThreadID: "thread"}
+	req := provider.Request{Model: DefaultModel, ThreadID: "thread", CredentialScope: "same-untrusted-label"}
 	original := New(Config{BaseURL: server.URL, APIKey: "original", HTTPClient: server.Client()})
 	first, err := original.Stream(t.Context(), req, nil)
 	if err != nil {

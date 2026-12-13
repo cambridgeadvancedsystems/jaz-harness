@@ -321,7 +321,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	headers, _ := json.Marshal(c.cfg.ExtraHeaders)
 	owner := provider.ReplayScope(credential, c.cfg.AWS.AccessKeyID, string(headers))
 	route := provider.ReplayScope(endpoint, string(c.cfg.Mode), c.cfg.APIVersion)
-	scope := req.ReplayScope(c.ID(), WireFormat, route, owner)
+	scope := req.ReplayScope(c.ID(), WireFormat, route, owner, c.cfg.RelayMode)
 	wireReq := req
 	wireReq.Messages = provider.ScopeHistory(req.Messages, scope)
 	body, betas, err := c.buildRequestBody(wireReq)

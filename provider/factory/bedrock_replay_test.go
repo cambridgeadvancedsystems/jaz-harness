@@ -55,3 +55,31 @@ func TestBedrockRelayGrantRotationDoesNotChangeOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestBedrockChatRelayOnlySendsGrant(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Jaz-LLM-Token") == "" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected Bedrock relay authentication")
+		}
+		io.WriteString(w, "data: "+`{"id":"chat","choices":[{"delta":{"content":"answer"}}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	var owner string
+	for _, grant := range []string{"initial", "renewed"} {
+		p, err := factory.New(factory.ProfileConfig{
+			Provider: "bedrock_openai", RelayMode: true, BaseURL: server.URL, APIKey: grant,
+			ExtraHeaders: map[string]string{"X-Jaz-LLM-Token": grant},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := p.Stream(t.Context(), provider.Request{Model: "openai.gpt-oss-120b", ThreadID: "thread", CredentialScope: "generation"}, nil)
+		if err != nil || resp.Native == nil || resp.Native.ReplayScope == "" {
+			t.Fatalf("missing Bedrock replay scope: %v", err)
+		}
+		if owner != "" && owner != resp.Native.ReplayScope {
+			t.Fatal("renewal changed Bedrock account identity")
+		}
+		owner = resp.Native.ReplayScope
+	}
+}

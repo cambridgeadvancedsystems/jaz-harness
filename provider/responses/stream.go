@@ -150,49 +150,47 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				})
 			}
 		case "response.image_generation_call.in_progress", "response.image_generation_call.generating":
+			toolActivity = true
 			emitHostedOnce(firstNonEmpty(ev.ItemID, ev.CallID), "image_generation", "")
-		case "response.output_item.added":
-			if emit != nil && len(ev.Item) > 0 {
-				var meta struct {
-					Type   string `json:"type"`
-					ID     string `json:"id"`
-					CallID string `json:"call_id"`
-					Name   string `json:"name"`
-					Phase  string `json:"phase"`
-				}
-				if json.Unmarshal(ev.Item, &meta) == nil {
-					if meta.Type == "message" {
-						assistant.start(meta.ID, meta.Phase)
-					}
-					if meta.Type == "function_call" && meta.CallID == "" && meta.ID != "" {
-						meta.CallID = provider.MissingCallID("call_", provider.ReplayScope(d.CallNamespace, respID), 0, []byte(meta.ID))
-						streamCallIDs[meta.ID] = meta.CallID
-					}
-					if meta.Type == "function_call" && !isHosted(meta.CallID, meta.Name) {
-						emit(provider.StreamChunk{Kind: provider.DeltaToolCallStart, CallID: meta.CallID, ToolName: meta.Name})
-					} else if isHostedOutputItemType(meta.Type) || isHosted(meta.CallID, meta.Name) {
-						emitHostedOnce(firstNonEmpty(meta.CallID, meta.ID), hostedDisplayName(meta.Type, meta.Name), "")
+		case "response.output_item.added", "response.output_item.done":
+			var item outputItem
+			if err := json.Unmarshal(ev.Item, &item); err != nil {
+				return err
+			}
+			toolActivity = toolActivity || item.isTool()
+			refused = refused || item.refused()
+			if evType == "response.output_item.done" {
+				assistant.complete(item)
+				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, item.ID, ev.Item)
+				if emit != nil && item.isTool() {
+					_, activity := item.blocks(ev.Item, isHosted)
+					if activity != nil {
+						emit(provider.StreamChunk{
+							Kind:   provider.DeltaHostedToolComplete,
+							CallID: activity.callID, ToolName: activity.name, Detail: activity.detail,
+						})
 					}
 				}
+				break
+			}
+			if item.Type == "message" {
+				assistant.start(item.ID, item.Phase)
+			}
+			if item.Type == "function_call" && item.CallID == "" && item.ID != "" {
+				item.CallID = provider.MissingCallID("call_", provider.ReplayScope(d.CallNamespace, respID), 0, []byte(item.ID))
+				streamCallIDs[item.ID] = item.CallID
+			}
+			if item.Type == "function_call" && !isHosted(item.CallID, item.Name) {
+				if emit != nil {
+					emit(provider.StreamChunk{Kind: provider.DeltaToolCallStart, CallID: item.CallID, ToolName: item.Name})
+				}
+			} else if item.isTool() {
+				emitHostedOnce(firstNonEmpty(item.CallID, item.ID), hostedDisplayName(item.Type, item.Name), "")
 			}
 		case "response.function_call_arguments.delta":
+			toolActivity = true
 			if emit != nil && ev.Delta != "" {
 				emit(provider.StreamChunk{Kind: provider.DeltaToolCallArgs, CallID: firstNonEmpty(ev.CallID, streamCallIDs[ev.ItemID]), Arguments: ev.Delta})
-			}
-		case "response.output_item.done":
-			if len(ev.Item) > 0 {
-				assistant.complete(ev.Item)
-				indexedItems = addStreamOutput(indexedItems, ev.OutputIndex, ev.Item)
-				decoded, hostedDone := decodeOutputItemWithActivity(ev.Item, isHosted)
-				if hostedDone != nil || (len(decoded) > 0 && decoded[0].Type == schema.BlockToolCall) {
-					toolActivity = true
-				}
-				if emit != nil && hostedDone != nil {
-					emit(provider.StreamChunk{
-						Kind:   provider.DeltaHostedToolComplete,
-						CallID: hostedDone.callID, ToolName: hostedDone.name, Detail: hostedDone.detail,
-					})
-				}
 			}
 		case "response.completed", "response.incomplete":
 			if evType == "response.incomplete" {
@@ -202,13 +200,10 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 				if evType == "response.completed" && ev.Response.Status != "" {
 					stopReason = ev.Response.Status
 				}
-				if stopReason == "incomplete" && !toolActivity && ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
+				if stopReason == "incomplete" && ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
 					stopReason = "max_output_tokens"
 				}
 				rawItems = ev.Response.Output
-				for _, item := range rawItems {
-					assistant.complete(item)
-				}
 				respCitations = parseTopLevelCitations(ev.Response.Citations)
 			}
 			return errTerminalResponse
@@ -242,27 +237,27 @@ func ParseSSE(r io.Reader, d Dialect, fallbackModel string, emit provider.Stream
 			rawItems = append(rawItems, item.raw)
 		}
 	}
-	for i, item := range rawItems {
-		if isCompactionItemType(RawItemType(item)) && !HasOpaqueCompaction(item) {
+	namespace := provider.ReplayScope(d.CallNamespace, respID)
+	for i, raw := range rawItems {
+		var item outputItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return result, err
+		}
+		if isCompactionItemType(item.Type) && item.EncryptedContent == "" {
 			return result, errors.New("responses stream returned an empty encrypted compaction item")
 		}
-		if RawItemType(item) == "message" {
-			var m struct {
-				Content []struct{ Type string }
-			}
-			if err := json.Unmarshal(item, &m); err != nil {
-				return result, err
-			}
-			for _, part := range m.Content {
-				refused = refused || part.Type == "refusal"
-			}
-		}
-		rawItems[i] = ensureResponsesCallID(item, provider.ReplayScope(d.CallNamespace, respID), i)
-		decoded, _ := decodeOutputItemWithActivity(rawItems[i], isHosted)
+		assistant.complete(item)
+		refused = refused || item.refused()
+		toolActivity = toolActivity || item.isTool()
+		rawItems[i] = item.ensureCallID(raw, namespace, i)
+		decoded, _ := item.blocks(rawItems[i], isHosted)
 		result.Blocks = append(result.Blocks, decoded...)
 	}
-	if refused {
+	switch {
+	case refused:
 		result.StopReason = "refusal"
+	case toolActivity && result.StopReason == "max_output_tokens":
+		result.StopReason = "incomplete"
 	}
 	mergeCitationsIntoLastTextBlock(result.Blocks, respCitations)
 	result.Native = &schema.NativeEnvelope{
@@ -277,31 +272,22 @@ type streamOutputItem struct {
 	raw   json.RawMessage
 }
 
-func addStreamOutput(items []streamOutputItem, index *int, raw json.RawMessage) []streamOutputItem {
-	var meta struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(raw, &meta)
+func addStreamOutput(items []streamOutputItem, index *int, id string, raw json.RawMessage) []streamOutputItem {
 	for i, item := range items {
 		sameIndex := index != nil && item.index != nil && *index == *item.index
-		if sameIndex || (meta.ID != "" && meta.ID == item.id) {
+		if sameIndex || (id != "" && id == item.id) {
 			if index == nil {
 				index = item.index
 			}
-			items[i] = streamOutputItem{index: index, id: meta.ID, raw: raw}
+			items[i] = streamOutputItem{index: index, id: id, raw: raw}
 			return items
 		}
 	}
-	return append(items, streamOutputItem{index: index, id: meta.ID, raw: raw})
+	return append(items, streamOutputItem{index: index, id: id, raw: raw})
 }
 
-func ensureResponsesCallID(raw json.RawMessage, responseID string, ordinal int) json.RawMessage {
-	var meta struct {
-		Type   string `json:"type"`
-		CallID string `json:"call_id"`
-		ID     string `json:"id"`
-	}
-	if json.Unmarshal(raw, &meta) != nil || meta.Type != "function_call" || meta.CallID != "" {
+func (meta *outputItem) ensureCallID(raw json.RawMessage, responseID string, ordinal int) json.RawMessage {
+	if meta.Type != "function_call" || meta.CallID != "" {
 		return raw
 	}
 	var item map[string]json.RawMessage
@@ -310,6 +296,7 @@ func ensureResponsesCallID(raw json.RawMessage, responseID string, ordinal int) 
 	if meta.ID != "" {
 		id = provider.MissingCallID("call_", responseID, 0, []byte(meta.ID))
 	}
+	meta.CallID = id
 	item["call_id"], _ = json.Marshal(id)
 	normalized, _ := json.Marshal(item)
 	return normalized
@@ -396,42 +383,51 @@ func mergeCitationsIntoLastTextBlock(blocks []schema.ContentBlock, extra []schem
 	}
 }
 
-func decodeOutputItemWithActivity(raw json.RawMessage, isHosted func(callID, name string) bool) ([]schema.ContentBlock, *hostedActivity) {
-	var item struct {
-		Type             string `json:"type"`
-		ID               string `json:"id"`
-		CallID           string `json:"call_id"`
-		Name             string `json:"name"`
-		Status           string `json:"status"`
-		Arguments        string `json:"arguments"`
-		Input            string `json:"input"`
-		RevisedPrompt    string `json:"revised_prompt"`
-		Result           string `json:"result"`
-		EncryptedContent string `json:"encrypted_content"`
-		Action           *struct {
-			Type    string   `json:"type"`
-			Query   string   `json:"query"`
-			Queries []string `json:"queries"`
-			URL     string   `json:"url"`
-			Pattern string   `json:"pattern"`
-		} `json:"action"`
-		Summary []struct {
-			Text string `json:"text"`
-		} `json:"summary"`
-		Content []struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			Annotations []struct {
-				Type  string `json:"type"`
-				URL   string `json:"url"`
-				Title string `json:"title"`
-			} `json:"annotations"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(raw, &item) != nil {
-		return nil, nil
-	}
+type outputItem struct {
+	Phase            string `json:"phase"`
+	Type             string `json:"type"`
+	ID               string `json:"id"`
+	CallID           string `json:"call_id"`
+	Name             string `json:"name"`
+	Arguments        string `json:"arguments"`
+	RevisedPrompt    string `json:"revised_prompt"`
+	Result           string `json:"result"`
+	EncryptedContent string `json:"encrypted_content"`
+	Action           *struct {
+		Type    string   `json:"type"`
+		Query   string   `json:"query"`
+		Queries []string `json:"queries"`
+		URL     string   `json:"url"`
+		Pattern string   `json:"pattern"`
+	} `json:"action"`
+	Summary []struct {
+		Text string `json:"text"`
+	} `json:"summary"`
+	Content []struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Annotations []struct {
+			Type  string `json:"type"`
+			URL   string `json:"url"`
+			Title string `json:"title"`
+		} `json:"annotations"`
+	} `json:"content"`
+}
 
+func (item outputItem) isTool() bool {
+	return item.Type == "function_call" || isHostedOutputItemType(item.Type)
+}
+
+func (item outputItem) refused() bool {
+	for _, part := range item.Content {
+		if part.Type == "refusal" {
+			return true
+		}
+	}
+	return false
+}
+
+func (item outputItem) blocks(raw json.RawMessage, isHosted func(callID, name string) bool) ([]schema.ContentBlock, *hostedActivity) {
 	switch item.Type {
 	case "message":
 		var out []schema.ContentBlock

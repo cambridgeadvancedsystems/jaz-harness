@@ -3,6 +3,7 @@ package harness_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -87,6 +88,15 @@ func TestSubagentScopeIsolationAndSharedStepBudget(t *testing.T) {
 			})
 			defer ws.Close()
 			ws.RegisterInto(reg)
+			if reg.ChildWorkspace("pkg", true).Has("edit_file") {
+				t.Fatal("child received edit access without live authorization")
+			}
+			ws.AuthorizeChildWrite = func(_ context.Context, ex executor.Executor, scope string) error {
+				if !writable || ex.WorkspaceDir() != root || scope != "pkg" {
+					return fmt.Errorf("unexpected child grant %q", scope)
+				}
+				return nil
+			}
 			p := &scriptedProvider{id: "openai", responses: []provider.Response{
 				{Blocks: []schema.ContentBlock{modelTool("child", "subagent", `{"prompt":"Inspect this directory","path":"pkg","mode":"`+name+`","max_steps":4}`)}},
 				{Blocks: []schema.ContentBlock{

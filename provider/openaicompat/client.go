@@ -40,6 +40,7 @@ type Config struct {
 	Flavor       Flavor
 	BaseURL      string
 	APIKey       string
+	RelayMode    bool
 	AWS          *auth.AWSCredentials // optional AWS SigV4 for Bedrock endpoints
 	HTTPReferer  string               // OpenRouter optional HTTP-Referer
 	AppTitle     string               // OpenRouter optional X-Title
@@ -171,7 +172,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if c.cfg.AWS != nil {
 		owner = provider.ReplayScope(owner, c.cfg.AWS.AccessKeyID)
 	}
-	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner)
+	scope := req.ReplayScope(c.ID(), WireFormat, endpoint, owner, c.cfg.RelayMode)
 	policy := req.ResolvePrefix().SystemPrompt
 	wire := provider.WirePrefix{Tools: []string{"tools", "tool_choice"}, History: "messages", PolicyAtHead: strings.TrimSpace(policy) != ""}
 	ctx = provider.TraceRequest(ctx, req, c.ID(), scope, body, wire)
@@ -195,9 +196,12 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 				httpReq.Header.Set("X-Title", c.cfg.AppTitle)
 			}
 		}
-		if c.cfg.AWS != nil && c.cfg.AWS.AccessKeyID != "" {
+		switch {
+		case c.cfg.RelayMode && c.cfg.Flavor == FlavorBedrock:
+			// The relay grant is already in ExtraHeaders. The relay signs upstream.
+		case !c.cfg.RelayMode && c.cfg.AWS != nil && c.cfg.AWS.AccessKeyID != "":
 			auth.SignAWSV4(httpReq, body, *c.cfg.AWS, "bedrock", c.nowFn())
-		} else if c.cfg.APIKey != "" {
+		case c.cfg.APIKey != "":
 			httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 		}
 		return provider.DoHTTP(c.httpClient, httpReq)

@@ -80,7 +80,10 @@ func (w *WorkspaceToolset) runStructured(ctx context.Context, p executor.Workspa
 	if !ok {
 		return Result{}, errors.New("executor does not support rooted workspace operations")
 	}
-	if !parent && w.AuthorizeChildWrite != nil && (p.Operation == executor.WorkspaceEdit || p.Operation == executor.WorkspacePatch) {
+	if !parent && (p.Operation == executor.WorkspaceEdit || p.Operation == executor.WorkspacePatch) {
+		if w.AuthorizeChildWrite == nil {
+			return Result{}, errors.New("delegated writes are unavailable")
+		}
 		if err := w.AuthorizeChildWrite(ctx, ex, p.Scope); err != nil {
 			return Result{}, err
 		}
@@ -103,25 +106,13 @@ func (r *Registry) ChildWorkspace(scope string, writable bool) *Registry {
 	r.mu.RLock()
 	workspace := r.workspace
 	r.mu.RUnlock()
-	if workspace != nil {
-		parent := workspace
-		workspace = NewWorkspaceToolset(func(ctx context.Context) (executor.Executor, error) {
-			ex, _, err := parent.attach(ctx, false)
-			if err != nil {
-				return nil, err
-			}
-			if wrapper, ok := ex.(executor.AttachedExecutor); ok {
-				return wrapper.EnsureAttached(ctx)
-			}
-			return ex, nil
-		})
-		workspace.SetMaxOutputBytes(parent.outputLimit())
-		workspace.registerStructured(child, inspectionTools, scope, r)
-		workspace.registerStructured(child, searchTools, scope, r)
-		if writable {
-			workspace.AuthorizeChildWrite = parent.AuthorizeChildWrite
-			workspace.registerStructured(child, editTools, scope, r)
-		}
+	if workspace == nil {
+		return child
+	}
+	workspace.registerStructured(child, inspectionTools, scope, r)
+	workspace.registerStructured(child, searchTools, scope, r)
+	if writable && workspace.AuthorizeChildWrite != nil {
+		workspace.registerStructured(child, editTools, scope, r)
 	}
 	return child
 }

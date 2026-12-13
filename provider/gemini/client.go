@@ -247,7 +247,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if err != nil {
 		return out, err
 	}
-	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, c.replayOwner(creds))
+	scope := req.ReplayScope(c.ID(), c.WireFormat(), endpoint, c.replayOwner(creds), c.cfg.RelayMode)
 	if req.ContinuationScope != "" && req.ContinuationScope != scope {
 		return out, errors.New("gemini continuation authorization scope changed")
 	}
