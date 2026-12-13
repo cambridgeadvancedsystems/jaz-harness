@@ -263,14 +263,6 @@ func buildFunctionCallOutputItem(b schema.ContentBlock, allowOriginal bool) map[
 	}
 }
 
-func BuildTools(defs []schema.ToolDef, hosted []schema.HostedTool, stripExternalWebAccess bool) []any {
-	return BuildToolsForDialect(defs, hosted, Dialect{
-		StripExternalWebAccess:   stripExternalWebAccess,
-		AllowImageGenerationTool: !stripExternalWebAccess,
-		AllowXSearchTool:         stripExternalWebAccess,
-	})
-}
-
 func BuildToolsForDialect(defs []schema.ToolDef, hosted []schema.HostedTool, d Dialect) []any {
 	out := make([]any, 0, len(defs)+len(hosted))
 	for _, t := range defs {
@@ -282,6 +274,10 @@ func BuildToolsForDialect(defs []schema.ToolDef, hosted []schema.HostedTool, d D
 			"type":       "function",
 			"name":       t.Name,
 			"parameters": params,
+		}
+		// OpenAI Responses can otherwise normalize optional parameters into required ones.
+		if d.WireFormat == "openai_responses" {
+			item["strict"] = false
 		}
 		if t.Description != "" {
 			item["description"] = t.Description

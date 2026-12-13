@@ -20,6 +20,8 @@ Idiomatic Go root packages under `github.com/cambridgeadvancedsystems/jaz-harnes
 
 ## Native Provider Tool Matrix
 
+OpenAI Responses function tools send `strict: false` to preserve optional arguments, including the distinction between an omitted value and an explicit clear.
+
 All providers speak their vendor's native wire protocol directly. Universal image tools (`view_image` and `generate_image`) work across **every** provider: `view_image` injects validated workspace/local images into each provider's native multimodal tool-response format, and `generate_image` uses the active provider's native image backend when available or a configurable fallback `provider.ImageGenerator` otherwise (with full reference/input image support via `referenced_image_paths` and `num_last_images_to_include`).
 
 | Provider ID | Wire Protocol | Native Web Search | Native Web Fetch / URL | Native X / Social Search | Image Generation (Native & Fallback) | Multimodal Tool Inputs (`view_image`) | Deferred Tool Search | Native Compaction |
