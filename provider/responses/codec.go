@@ -10,6 +10,8 @@ import (
 	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
 )
 
+const OpenAIWireFormat = "openai_responses"
+
 // Dialect parameterizes the shared OpenAI / xAI Responses API wire codec
 // without forcing lossy translation onto non-Responses providers.
 type Dialect struct {
@@ -92,7 +94,7 @@ func HasOpaqueCompaction(raw json.RawMessage) bool {
 func BuildInputItems(msgs []schema.Message, wireFormat string) []any {
 	return BuildInputItemsWithDialect(msgs, Dialect{
 		WireFormat:          wireFormat,
-		AllowOriginalDetail: wireFormat == "openai_responses",
+		AllowOriginalDetail: wireFormat == OpenAIWireFormat,
 	})
 }
 
@@ -163,7 +165,7 @@ func BuildInputItemsWithDialect(msgs []schema.Message, d Dialect) []any {
 			case schema.BlockImage:
 				// Preserve native OpenAI image_generation_call items verbatim for
 				// multi-turn iterative image editing continuity.
-				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == d.WireFormat && d.WireFormat == "openai_responses" && RawItemType(b.ProviderOpaque) == "image_generation_call" {
+				if len(b.ProviderOpaque) > 0 && m.Native != nil && m.Native.WireFormat == d.WireFormat && d.WireFormat == OpenAIWireFormat && RawItemType(b.ProviderOpaque) == "image_generation_call" {
 					flushUserParts()
 					out = append(out, b.ProviderOpaque)
 					continue
@@ -263,7 +265,7 @@ func buildFunctionCallOutputItem(b schema.ContentBlock, allowOriginal bool) map[
 	}
 }
 
-func BuildToolsForDialect(defs []schema.ToolDef, hosted []schema.HostedTool, d Dialect) []any {
+func (d Dialect) Tools(defs []schema.ToolDef, hosted []schema.HostedTool) []any {
 	out := make([]any, 0, len(defs)+len(hosted))
 	for _, t := range defs {
 		params := t.InputSchema
@@ -276,7 +278,7 @@ func BuildToolsForDialect(defs []schema.ToolDef, hosted []schema.HostedTool, d D
 			"parameters": params,
 		}
 		// OpenAI Responses can otherwise normalize optional parameters into required ones.
-		if d.WireFormat == "openai_responses" {
+		if d.WireFormat == OpenAIWireFormat {
 			item["strict"] = false
 		}
 		if t.Description != "" {

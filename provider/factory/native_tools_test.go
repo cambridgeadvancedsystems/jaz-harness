@@ -97,6 +97,7 @@ func TestGrokNativeXSearchCitationsMultimodalToolOutputAndImageGen(t *testing.T)
 	res, err := p.Stream(context.Background(), provider.Request{
 		ThreadID: "thr_grok_mm",
 		Model:    "grok-4",
+		Tools:    []schema.ToolDef{{Name: "view_image"}},
 		HostedTools: []schema.HostedTool{
 			{Type: "x_search", Config: map[string]any{"allowed_x_handles": []string{"golang"}, "from_date": "2026-01-01", "enable_image_understanding": true}},
 			{Type: "web_search", Config: map[string]any{"allowed_domains": []string{"go.dev"}, "external_web_access": true}},
@@ -125,6 +126,7 @@ func TestGrokNativeXSearchCitationsMultimodalToolOutputAndImageGen(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, want := range []string{
+		`"type":"function"`,
 		`"type":"x_search"`,
 		`"allowed_x_handles":["golang"]`,
 		`"allowed_domains":["go.dev"]`,
@@ -135,7 +137,7 @@ func TestGrokNativeXSearchCitationsMultimodalToolOutputAndImageGen(t *testing.T)
 			t.Fatalf("grok request missing %s\nbody=%s", want, streamReqBody)
 		}
 	}
-	for _, forbid := range []string{`"external_web_access"`, `"image_generation"`, `"detail":"original"`} {
+	for _, forbid := range []string{`"strict"`, `"external_web_access"`, `"image_generation"`, `"detail":"original"`} {
 		if strings.Contains(streamReqBody, forbid) {
 			t.Fatalf("grok request must strip %s\nbody=%s", forbid, streamReqBody)
 		}

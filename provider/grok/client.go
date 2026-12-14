@@ -101,7 +101,7 @@ func (c *Client) buildRequestBody(req provider.Request) ([]byte, error) {
 	if eff := normalizeEffort(req.ReasoningEffort); eff != "" {
 		payload["reasoning"] = map[string]any{"effort": eff}
 	}
-	if tools := responses.BuildToolsForDialect(req.Tools, req.HostedTools, d); len(tools) > 0 {
+	if tools := d.Tools(req.Tools, req.HostedTools); len(tools) > 0 {
 		payload["tools"] = tools
 	}
 	if tc := responses.BuildToolChoice(req.ToolChoice); tc != nil {

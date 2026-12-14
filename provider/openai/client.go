@@ -21,7 +21,7 @@ import (
 const (
 	DefaultBaseURL     = "https://api.openai.com/v1"
 	DefaultModel       = schema.DefaultOpenAIModel
-	WireFormat         = "openai_responses"
+	WireFormat         = responses.OpenAIWireFormat
 	turnStateHeaderKey = "x-codex-turn-state"
 )
 
@@ -123,7 +123,7 @@ func (c *Client) buildRequestBody(req provider.Request, stream bool) ([]byte, er
 		payload["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 		payload["include"] = []string{"reasoning.encrypted_content"}
 	}
-	if tools := responses.BuildToolsForDialect(req.Tools, req.HostedTools, d); len(tools) > 0 {
+	if tools := d.Tools(req.Tools, req.HostedTools); len(tools) > 0 {
 		payload["tools"] = tools
 		payload["parallel_tool_calls"] = true
 	}
