@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/executor"
 )
 
 const (

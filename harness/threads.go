@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 func (e *Engine) CreateThread(ctx context.Context, th schema.Thread) (schema.Thread, error) {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/compact"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 // CompactThread runs an explicit provider-aware compaction checkpoint.

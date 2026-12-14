@@ -1,4 +1,4 @@
-module github.com/cambridgeadvancedsystems/jaz-harness
+module github.com/gluonfield/jaz-harness
 
 go 1.26.0
 

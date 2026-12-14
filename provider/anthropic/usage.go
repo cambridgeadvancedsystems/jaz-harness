@@ -1,6 +1,6 @@
 package anthropic
 
-import "github.com/cambridgeadvancedsystems/jaz-harness/schema"
+import "github.com/gluonfield/jaz-harness/schema"
 
 type anthropicCounters struct {
 	Input  *int64 `json:"input_tokens"`

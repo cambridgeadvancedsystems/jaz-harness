@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/harness"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/factory"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/cambridgeadvancedsystems/jaz-harness/skills"
-	"github.com/cambridgeadvancedsystems/jaz-harness/store"
-	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+	"github.com/gluonfield/jaz-harness/harness"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider/factory"
+	"github.com/gluonfield/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/skills"
+	"github.com/gluonfield/jaz-harness/store"
+	"github.com/gluonfield/jaz-harness/tools"
 )
 
 const responseDone = `{"type":"response.completed","response":{"id":"private-response-id","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"input_tokens_details":{"cached_tokens":0}},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}}`

@@ -3,7 +3,7 @@ package harness
 import (
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider"
 )
 
 type assistantStream struct {

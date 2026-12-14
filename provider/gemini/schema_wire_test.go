@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 func TestGeminiToolSchemaWirePayload(t *testing.T) {

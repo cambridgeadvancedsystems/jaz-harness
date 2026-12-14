@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/auth"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 const codexDone = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-private\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"private-reasoning\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"visible output\"}]}]}}\n\n"

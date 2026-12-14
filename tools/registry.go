@@ -10,11 +10,11 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
-	"github.com/cambridgeadvancedsystems/jaz-harness/mcp"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/cambridgeadvancedsystems/jaz-harness/skills"
+	"github.com/gluonfield/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/mcp"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/skills"
 )
 
 const DefaultMaxMCPToolOutputBytes = 256 * 1024

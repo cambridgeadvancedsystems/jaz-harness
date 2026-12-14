@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 func (e *Engine) Subscribe(threadID string) (<-chan schema.SessionEvent, func()) {

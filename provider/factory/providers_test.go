@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/factory"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/gemini"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/auth"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider/factory"
+	"github.com/gluonfield/jaz-harness/provider/gemini"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 func makeBedrockEventFrame(t *testing.T, innerJSON string) []byte {

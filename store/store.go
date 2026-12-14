@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 var ErrNotFound = errors.New("record not found")

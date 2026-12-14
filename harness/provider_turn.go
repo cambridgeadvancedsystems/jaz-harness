@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/compact"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 // streamTurnStep keeps the original request intact throughout a Gemini

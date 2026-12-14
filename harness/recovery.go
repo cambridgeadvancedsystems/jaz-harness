@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/compact"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/cambridgeadvancedsystems/jaz-harness/store"
+	"github.com/gluonfield/jaz-harness/compact"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/store"
 )
 
 // turnJournal owns the authorized history cursor and the committed

@@ -5,13 +5,13 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/anthropic"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/gemini"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/grok"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/openai"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/openaicompat"
+	"github.com/gluonfield/jaz-harness/auth"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider/anthropic"
+	"github.com/gluonfield/jaz-harness/provider/gemini"
+	"github.com/gluonfield/jaz-harness/provider/grok"
+	"github.com/gluonfield/jaz-harness/provider/openai"
+	"github.com/gluonfield/jaz-harness/provider/openaicompat"
 )
 
 type ProfileConfig struct {

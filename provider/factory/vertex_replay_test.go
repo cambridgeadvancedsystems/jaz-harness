@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/factory"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider/gemini"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider/factory"
+	"github.com/gluonfield/jaz-harness/provider/gemini"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 func TestDirectVertexNativeReplaySurvivesTokenRefresh(t *testing.T) {

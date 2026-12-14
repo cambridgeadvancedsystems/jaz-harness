@@ -4,7 +4,7 @@ Multi-provider Go agent runtime and sandbox executor.
 
 ## Package Layout
 
-Idiomatic Go root packages under `github.com/cambridgeadvancedsystems/jaz-harness`:
+Idiomatic Go root packages under `github.com/gluonfield/jaz-harness`:
 
 - `harness` — core multi-step agent loop, steering, cancellation, heartbeats, and server-compaction persistence
 - `provider/...` — native wire-protocol clients (`openai`, `anthropic`, `grok`, `gemini`, `openaicompat`, `responses`, `factory`)

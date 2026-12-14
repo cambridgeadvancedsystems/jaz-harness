@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 const (

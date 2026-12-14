@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/executor"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )

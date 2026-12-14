@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider"
 )
 
 type assistantItems struct {

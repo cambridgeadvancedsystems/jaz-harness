@@ -1,6 +1,6 @@
 package gemini
 
-import "github.com/cambridgeadvancedsystems/jaz-harness/schema"
+import "github.com/gluonfield/jaz-harness/schema"
 
 type geminiUsageInput struct {
 	prompt int64

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor/execserver"
-	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+	"github.com/gluonfield/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/executor/execserver"
+	"github.com/gluonfield/jaz-harness/tools"
 )
 
 type wrappedWorkspaceExecutor struct {

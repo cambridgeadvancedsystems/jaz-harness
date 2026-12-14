@@ -5,8 +5,8 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/auth"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/auth"
+	"github.com/gluonfield/jaz-harness/provider"
 )
 
 // All attempts for one serialized request share credentials and routing state.

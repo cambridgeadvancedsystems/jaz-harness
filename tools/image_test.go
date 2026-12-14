@@ -14,11 +14,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
-	"github.com/cambridgeadvancedsystems/jaz-harness/mcp"
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+	"github.com/gluonfield/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/mcp"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/tools"
 )
 
 func makeTestPNG(t *testing.T, c color.RGBA) []byte {

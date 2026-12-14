@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/provider"
 )
 
 type TokenSource func(ctx context.Context) (string, error)

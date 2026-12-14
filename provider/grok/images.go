@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/provider"
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/provider"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 const DefaultImageModel = schema.DefaultGrokImageModel

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 // StablePolicy contains versioned instructions supplied by the host's static

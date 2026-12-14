@@ -14,7 +14,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/mcp"
+	"github.com/gluonfield/jaz-harness/mcp"
 )
 
 // CloudSkillsSnapshot matches the compiled in-memory snapshot schema

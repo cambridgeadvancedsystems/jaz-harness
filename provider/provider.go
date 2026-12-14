@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/schema"
 )
 
 type StreamDeltaKind string

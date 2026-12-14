@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor"
+	"github.com/gluonfield/jaz-harness/executor"
 )
 
 const maxSymlinkHops = 40

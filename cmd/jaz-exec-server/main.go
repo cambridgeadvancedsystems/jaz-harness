@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/executor/execserver"
+	"github.com/gluonfield/jaz-harness/executor/execserver"
 )
 
 func main() {

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/cambridgeadvancedsystems/jaz-harness/schema"
-	"github.com/cambridgeadvancedsystems/jaz-harness/tools"
+	"github.com/gluonfield/jaz-harness/schema"
+	"github.com/gluonfield/jaz-harness/tools"
 )
 
 func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) ([]schema.ContentBlock, schema.Usage) {
