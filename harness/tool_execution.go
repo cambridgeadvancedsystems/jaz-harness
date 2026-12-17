@@ -3,15 +3,24 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 
 	"github.com/gluonfield/jaz-harness/schema"
 	"github.com/gluonfield/jaz-harness/tools"
 )
 
-func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) ([]schema.ContentBlock, schema.Usage) {
+// ExecutionBlocker marks an unrecoverable prerequisite failure. The model
+// still sees the tool result and can explain the failure to the user.
+type ExecutionBlocker interface {
+	error
+	ExecutionBlocked()
+}
+
+func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) ([]schema.ContentBlock, schema.Usage, string) {
 	results := make([]schema.ContentBlock, len(calls))
 	usage := make([]schema.Usage, len(calls))
+	blocked := make([]string, len(calls))
 	var wg sync.WaitGroup
 	execute := func(i int, call schema.ContentBlock) {
 		var argsAny any
@@ -29,6 +38,10 @@ func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch in
 		if err != nil {
 			status = "failed"
 			out = err.Error()
+			var blocker ExecutionBlocker
+			if errors.As(err, &blocker) {
+				blocked[i] = out
+			}
 		}
 		usage[i] = res.Usage
 		evPayload := map[string]any{
@@ -74,7 +87,13 @@ func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch in
 	for _, cost := range usage {
 		combined.Add(cost)
 	}
-	return results, combined
+	// Choose in request order, independent of goroutine scheduling.
+	for _, reason := range blocked {
+		if reason != "" {
+			return results, combined, reason
+		}
+	}
+	return results, combined, ""
 }
 
 func collectConversationImages(msgs []schema.Message, currentStepBlocks []schema.ContentBlock) []schema.ImageSource {

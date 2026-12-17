@@ -23,13 +23,14 @@ type TurnProgress struct {
 	RequestSequence int
 	LastInputTokens int64
 	OutputContinued bool
+	BlockedReason   string `json:",omitempty"`
 }
 
 func (p TurnProgress) valid() bool {
 	if p.Binding == "" || p.Steps < 0 || p.RequestSequence < p.Steps || p.LastInputTokens < 0 {
 		return false
 	}
-	return p.Steps > 0 || (p.RequestSequence == 0 && p.LastInputTokens == 0 && !p.OutputContinued)
+	return p.Steps > 0 || (p.RequestSequence == 0 && p.LastInputTokens == 0 && !p.OutputContinued && p.BlockedReason == "")
 }
 
 // CanFollow admits an identical retry or a later complete round. Extra
@@ -42,6 +43,9 @@ func (p TurnProgress) CanFollow(previous *TurnProgress) bool {
 		return p.Steps == 0
 	}
 	if p.Binding != previous.Binding || (previous.OutputContinued && !p.OutputContinued) {
+		return false
+	}
+	if previous.BlockedReason != "" && p.BlockedReason != previous.BlockedReason {
 		return false
 	}
 	if p.Steps == previous.Steps {
