@@ -17,10 +17,19 @@ type ExecutionBlocker interface {
 	ExecutionBlocked()
 }
 
-func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock) ([]schema.ContentBlock, schema.Usage, string) {
+// The marker must survive serialization of a continuation and the return
+// from a delegated turn, even when the original tool error is no longer live.
+type blockedExecution string
+
+func (b blockedExecution) Error() string   { return string(b) }
+func (blockedExecution) ExecutionBlocked() {}
+
+func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch int64, calls []schema.ContentBlock, progress *TurnProgress) ([]schema.ContentBlock, schema.Usage) {
 	results := make([]schema.ContentBlock, len(calls))
-	usage := make([]schema.Usage, len(calls))
-	blocked := make([]string, len(calls))
+	outcomes := make([]struct {
+		usage   schema.Usage
+		blocked bool
+	}, len(calls))
 	var wg sync.WaitGroup
 	execute := func(i int, call schema.ContentBlock) {
 		var argsAny any
@@ -38,12 +47,9 @@ func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch in
 		if err != nil {
 			status = "failed"
 			out = err.Error()
-			var blocker ExecutionBlocker
-			if errors.As(err, &blocker) {
-				blocked[i] = out
-			}
+			_, outcomes[i].blocked = errors.AsType[ExecutionBlocker](err)
 		}
-		usage[i] = res.Usage
+		outcomes[i].usage = res.Usage
 		evPayload := map[string]any{
 			"call_id":  call.CallID,
 			"tool":     call.Name,
@@ -84,16 +90,14 @@ func (e *Engine) executeToolCalls(ctx context.Context, threadID string, epoch in
 	}
 	wg.Wait()
 	var combined schema.Usage
-	for _, cost := range usage {
-		combined.Add(cost)
-	}
-	// Choose in request order, independent of goroutine scheduling.
-	for _, reason := range blocked {
-		if reason != "" {
-			return results, combined, reason
+	// Aggregate in call order after all writes, regardless of scheduling.
+	for i, outcome := range outcomes {
+		combined.Add(outcome.usage)
+		if outcome.blocked && progress.BlockedReason == "" {
+			progress.BlockedReason = results[i].Output
 		}
 	}
-	return results, combined, ""
+	return results, combined
 }
 
 func collectConversationImages(msgs []schema.Message, currentStepBlocks []schema.ContentBlock) []schema.ImageSource {

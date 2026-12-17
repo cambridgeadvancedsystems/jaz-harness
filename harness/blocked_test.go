@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/gluonfield/jaz-harness/executor"
 	"github.com/gluonfield/jaz-harness/harness"
 	"github.com/gluonfield/jaz-harness/provider"
 	"github.com/gluonfield/jaz-harness/schema"
-	"github.com/gluonfield/jaz-harness/store"
 	"github.com/gluonfield/jaz-harness/tools"
 )
 
@@ -23,11 +24,9 @@ func TestExecutionBlocked(t *testing.T) {
 		t.Run(fmt.Sprint(blocked), func(t *testing.T) {
 			ctx := t.Context()
 			p := &scriptedProvider{id: "openai", wireFormat: "responses", responses: []provider.Response{
-				{Blocks: []schema.ContentBlock{{Type: schema.BlockToolCall, CallID: "1", Name: "checkout", Arguments: json.RawMessage("{}")}}},
-				{Blocks: []schema.ContentBlock{{Type: schema.BlockText, Text: "I could not check out the source."}}},
+				{Blocks: []schema.ContentBlock{modelTool("1", "checkout", "{}")}},
+				{Blocks: []schema.ContentBlock{modelText("I could not check out the source.")}},
 			}}
-			ps := provider.NewRegistry()
-			ps.Register(p.id, p)
 			reg := tools.NewRegistry(nil, nil)
 			reason := errors.New("Reconnect GitHub to access org/repo")
 			reg.Register(schema.ToolDef{Name: "checkout"}, func(context.Context, json.RawMessage) (string, error) {
@@ -36,12 +35,7 @@ func TestExecutionBlocked(t *testing.T) {
 				}
 				return "", reason
 			})
-			st := store.NewMemoryStore()
-			eng := harness.New(harness.Config{}, st, ps, reg, nil, nil)
-			th, err := eng.CreateThread(ctx, schema.Thread{Provider: p.id, Model: "gpt-5.4"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			eng, th := codingEngine(t, p, reg, 0)
 			first, err := eng.RunTurn(ctx, harness.TurnRequest{ThreadID: th.ID, Prompt: "make a change", ShouldYield: func() bool { return true }})
 			if err != nil || first.Continuation == nil {
 				t.Fatalf("expected yield: %+v %v", first, err)
@@ -72,5 +66,52 @@ func TestExecutionBlocked(t *testing.T) {
 				t.Fatalf("ordinary error: %+v %v", result, err)
 			}
 		})
+	}
+}
+
+func TestDelegatedExecutionBlockReachesParent(t *testing.T) {
+	reg := tools.NewRegistry(nil, nil)
+	ws := tools.NewWorkspaceToolset(func(context.Context) (executor.Executor, error) {
+		return nil, workspaceDenied{errors.New("reconnect to read org/code")}
+	})
+	defer ws.Close()
+	ws.RegisterInto(reg)
+	p := &scriptedProvider{id: "openai", responses: []provider.Response{
+		{Blocks: []schema.ContentBlock{modelTool("inspect", "subagent", `{"prompt":"Check source","path":"pkg","max_steps":2}`)}},
+		{Blocks: []schema.ContentBlock{modelTool("read", "read_file", `{"path":"input"}`)}},
+		{Blocks: []schema.ContentBlock{modelText("Cannot read source")}, Usage: schema.Usage{OutputTokens: 3}},
+		{Blocks: []schema.ContentBlock{modelText("I could not inspect the code.")}},
+	}}
+	e, th := codingEngine(t, p, reg, 4)
+	result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Inspect"})
+	var block harness.ExecutionBlocker
+	if !errors.As(err, &block) || result.Status != "failed" || !strings.Contains(result.ErrorMessage, "org/code") || result.Usage.OutputTokens != 3 {
+		t.Fatalf("delegation lost the blocker or usage: %+v, %v", result, err)
+	}
+}
+
+func TestParallelBlockSurvivesStepLimit(t *testing.T) {
+	reg := tools.NewRegistry(nil, nil)
+	done := make(chan struct{})
+	reg.Register(schema.ToolDef{Name: "first"}, func(ctx context.Context, _ json.RawMessage) (string, error) {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return "", workspaceDenied{errors.New("first denied")}
+	})
+	reg.Register(schema.ToolDef{Name: "second"}, func(context.Context, json.RawMessage) (string, error) {
+		close(done)
+		return "", workspaceDenied{errors.New("second denied")}
+	})
+	p := &scriptedProvider{id: "openai", responses: []provider.Response{
+		{Blocks: []schema.ContentBlock{modelTool("a", "first", "{}"), modelTool("b", "second", "{}")}},
+	}}
+	e, th := codingEngine(t, p, reg, 1)
+	result, err := e.RunTurn(t.Context(), harness.TurnRequest{ThreadID: th.ID, Prompt: "Run"})
+	var block harness.ExecutionBlocker
+	if !errors.As(err, &block) || block.Error() != "first denied" || !strings.Contains(result.ErrorMessage, "step budget") {
+		t.Fatalf("lost ordered cause or step limit: %+v, %v", result, err)
 	}
 }

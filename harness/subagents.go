@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -134,10 +135,14 @@ func (e *Engine) invokeSubagent(ctx context.Context, th schema.Thread, parent Tu
 	if err != nil {
 		return tools.Result{}, err
 	}
-	return tools.Result{Text: string(raw), Usage: res.Usage, Metadata: map[string]any{
+	result := tools.Result{Text: string(raw), Usage: res.Usage, Metadata: map[string]any{
 		"subagent_id":     out.ID,
 		"subagent_status": out.Status,
-	}}, nil
+	}}
+	if _, blocked := errors.AsType[ExecutionBlocker](runErr); blocked {
+		return result, runErr
+	}
+	return result, nil
 }
 
 func canDelegateWrite(scope string, allowed []string) bool {

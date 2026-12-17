@@ -279,6 +279,8 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		if err := runCtx.Err(); err != nil {
 			status = "interrupted"
 			runErr = err
+		} else if reason := blockedExecution(checkpoint.BlockedReason); reason != "" && !errors.Is(runErr, reason) {
+			runErr = errors.Join(reason, runErr)
 		}
 		th.Status = status
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -560,10 +562,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 			if e.cfg.ImageGenerator != nil {
 				toolCtx = tools.WithFallbackImageGenerator(toolCtx, e.cfg.ImageGenerator)
 			}
-			results, toolUsage, blocked := e.executeToolCalls(toolCtx, th.ID, epoch, calls)
-			if checkpoint.BlockedReason == "" {
-				checkpoint.BlockedReason = blocked
-			}
+			results, toolUsage := e.executeToolCalls(toolCtx, th.ID, epoch, calls, &checkpoint.TurnProgress)
 			meter.total.Add(toolUsage)
 			// Finish recording any side effects even if the turn was cancelled in the tool batch.
 			saveCtx, stopSaving := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
@@ -599,7 +598,7 @@ func (e *Engine) runTurn(ctx context.Context, req TurnRequest, budget *turnBudge
 		}
 
 		if checkpoint.BlockedReason != "" {
-			return finishErr(errors.New(checkpoint.BlockedReason))
+			return finishErr(blockedExecution(checkpoint.BlockedReason))
 		}
 		th.Status = "idle"
 		if err := e.store.UpdateThread(runCtx, th); err != nil {
